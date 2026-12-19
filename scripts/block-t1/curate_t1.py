@@ -36,7 +36,9 @@ SINGLE_STUDY_CAVEAT_DATASETS: frozenset[str] = frozenset({
     "staphylococcus_aureus__vancomycin",
 })
 
-_NUM_RE = re.compile(r"^\s*([<>]=?|==|=)?\s*([0-9]+(?:\.[0-9]+)?)(?:\s*/\s*[0-9]+(?:\.[0-9]+)?)?\s*$")
+_NUM_RE = re.compile(
+    r"^\s*(<=|>=|=<|=>|≤|≥|==|[<>=])?\s*([0-9]+(?:\.[0-9]+)?)(?:\s*/\s*[0-9]+(?:\.[0-9]+)?)?\s*$"
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -177,18 +179,34 @@ def parse_mic_record(row: Dict[str, Any]) -> Optional[Tuple[int, str]]:
             return None
 
     eff_sign = (sign_raw or inline_sign).strip()
-    if eff_sign in ("<", "<="):
+    step = int(round(math.log2(val)))
+    if step < -12 or step > 14:
+        return None
+    # Exact 1-to-1 parity with `src/curate.rs::parse_mic` (lines 207-228) and
+    # `src/mic_forensics.rs::curate_mic_from_val` (lines 174-204):
+    # - `<=` -> AtMost(step)         (Y <= step)
+    # - `<`  -> AtMost(step - 1)     (Y <= step - 1, i.e., strictly < step)
+    # - `>`  -> Above(step)          (Y > step, i.e., Y >= step + 1)
+    # - `>=` -> Above(step - 1)      (Y > step - 1, i.e., Y >= step)
+    # - `=`  -> Exact(step)          (Y == step)
+    if eff_sign in ("<=", "=<", "≤"):
         censor = "left"
-    elif eff_sign in (">", ">="):
+        log2_step = step
+    elif eff_sign == "<":
+        censor = "left"
+        log2_step = step - 1
+    elif eff_sign == ">":
         censor = "right"
+        log2_step = step
+    elif eff_sign in (">=", "=>", "≥"):
+        censor = "right"
+        log2_step = step - 1
     elif eff_sign in ("", "=", "=="):
         censor = "exact"
+        log2_step = step
     else:
         return None
 
-    log2_step = int(round(math.log2(val)))
-    if log2_step < -12 or log2_step > 14:
-        return None
     return (log2_step, censor)
 
 

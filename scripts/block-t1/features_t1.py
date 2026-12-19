@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Strictly fold-isolated Area 4B multi-block feature pipeline & calibration wrapper.
+"""Strictly fold-isolated Area 4B-v2 multi-block feature pipeline & calibration wrapper.
 
 Wires all frozen Area 4B modules directly (zero reimplementation):
-- Block 1: AMRFinderPlus allele + subclass + Layer-2 intactness/disruption + Wave 8E `--catalog-v2`
-- Block 2: Multi-scale `k = 15 + 31` union screened via lineage-stratified CMH strictly on training rows
-- Block 3 (+ Block 5): `ProteinVariantEncoder(include_synonymous=False)` +
-  `BurdenEncoder(include_synonymous=False)` + `SitePositionContextEncoder`
-- Block 4: `reg7c_strict` promoter/porin/efflux-repressor calls oriented by
-  `ConsensusMinorityOrientator(minority_freq_max=0.50)` (susceptible-anchored)
+- Block 0: Explicit `known_gene_v2` catalog anchor (`X_block0`) with its own L2 penalty
+  (`block0_kg_plus_b1`) so L2 regularization never dilutes causal catalog calls across
+  200+ correlated Block-1 genes
+- Block 1: AMRFinderPlus allele + subclass + Layer-2 intactness/disruption
+- Block 2: Multi-scale `k = 15 + 31` union screened via lineage-stratified CMH strictly
+  on training rows, gated by a lineage-clustered inner-CV `1-SE` balanced-accuracy guard
+- Legacy opt-in Blocks 3 & 4 (retired from default Area 4B-v2):
+  `ProteinVariantEncoder` + `BurdenEncoder` + `SitePositionContextEncoder` and `reg7c_strict`
 - Block 6 (optional): Wave 9B `Static3DPocketEncoder` + `Spatial3DKernelEncoder` when 3D sidecar supplied
 - Learner: Wave 7B `block_l2_full` (`evaluate_block_l2_fold` + `fit_block_l2_logistic`)
 - Clinical calibration: Wave 8D `PlattScaler` + Bayes prior-odds shift + `3:1`/`5:1` thresholds
@@ -74,11 +76,14 @@ _PORIN_REPRESSOR_GENES: frozenset[str] = frozenset({
 # Standard drug -> AMRFinderPlus rule tokens matching `scripts/mechanism/amr_rule.py` conventions.
 DRUG_CLASS_FALLBACK: Dict[str, Tuple[str, ...]] = {
     "amikacin": ("AMIKACIN", "AMINOGLYCOSIDE"),
+    "amoxicillin": ("AMOXICILLIN", "BETA-LACTAM"),
     "amoxicillin_clavulanate": ("BETA-LACTAM", "AMOXICILLIN-CLAVULANIC ACID", "CEPHALOSPORIN"),
     "ampicillin": ("AMPICILLIN", "BETA-LACTAM"),
     "ampicillin_sulbactam": ("BETA-LACTAM", "AMPICILLIN-SULBACTAM"),
     "azithromycin": ("AZITHROMYCIN", "MACROLIDE"),
     "aztreonam": ("AZTREONAM", "BETA-LACTAM", "CEPHALOSPORIN"),
+    "bedaquiline": ("BEDAQUILINE",),
+    "capreomycin": ("CAPREOMYCIN",),
     "cefazolin": ("CEFAZOLIN", "CEPHALOSPORIN", "BETA-LACTAM"),
     "cefepime": ("CEFEPIME", "CEPHALOSPORIN", "BETA-LACTAM"),
     "cefotaxime": ("CEFOTAXIME", "CEPHALOSPORIN", "BETA-LACTAM"),
@@ -90,8 +95,11 @@ DRUG_CLASS_FALLBACK: Dict[str, Tuple[str, ...]] = {
     "chloramphenicol": ("CHLORAMPHENICOL", "PHENICOL"),
     "ciprofloxacin": ("CIPROFLOXACIN", "QUINOLONE"),
     "clindamycin": ("CLINDAMYCIN", "LINCOSAMIDE"),
+    "clofazimine": ("CLOFAZIMINE",),
     "colistin": ("COLISTIN", "POLYMYXIN"),
+    "cycloserine": ("CYCLOSERINE",),
     "daptomycin": ("DAPTOMYCIN",),
+    "delamanid": ("DELAMANID",),
     "doxycycline": ("DOXYCYCLINE", "TETRACYCLINE"),
     "ertapenem": ("ERTAPENEM", "CARBAPENEM"),
     "erythromycin": ("ERYTHROMYCIN", "MACROLIDE"),
@@ -111,13 +119,20 @@ DRUG_CLASS_FALLBACK: Dict[str, Tuple[str, ...]] = {
     "moxifloxacin": ("MOXIFLOXACIN", "QUINOLONE"),
     "mupirocin": ("MUPIROCIN",),
     "nalidixic_acid": ("NALIDIXIC ACID", "QUINOLONE"),
+    "nicotinamide": ("NICOTINAMIDE", "PYRAZINAMIDE"),
     "nitrofurantoin": ("NITROFURANTOIN",),
     "ofloxacin": ("OFLOXACIN", "QUINOLONE"),
     "oxacillin": ("METHICILLIN", "BETA-LACTAM"),
+    "para_aminosalicylic_acid": ("PARA_AMINOSALICYLIC_ACID",),
+    "pefloxacin": ("PEFLOXACIN", "QUINOLONE"),
     "penicillin": ("PENICILLIN", "BETA-LACTAM"),
     "piperacillin_tazobactam": ("PIPERACILLIN-TAZOBACTAM", "BETA-LACTAM", "CEPHALOSPORIN"),
+    "pretomanid": ("PRETOMANID",),
+    "prothionamide": ("PROTHIONAMIDE", "ETHIONAMIDE"),
     "pyrazinamide": ("PYRAZINAMIDE",),
+    "rifabutin": ("RIFABUTIN", "RIFAMPIN", "RIFAMYCIN"),
     "rifampin": ("RIFAMPIN", "RIFAMYCIN"),
+    "spectinomycin": ("SPECTINOMYCIN",),
     "streptomycin": ("STREPTOMYCIN", "AMINOGLYCOSIDE"),
     "sulfamethoxazole": ("SULFONAMIDE",),
     "sulfamethoxazole_trimethoprim": ("SULFONAMIDE", "TRIMETHOPRIM"),
@@ -217,15 +232,61 @@ _DRUG_RULES_BY_DATASET: Dict[str, Tuple[Tuple[str, ...], ...]] = {}
 _DRUG_RULES_BY_DRUG: Dict[str, Tuple[Tuple[str, ...], ...]] = {}
 _DRUG_RULES_PATH = REPO_ROOT / "scripts" / "mechanism" / "drug_rules.tsv"
 if _DRUG_RULES_PATH.exists():
+    _mtb_rules_pending: List[Tuple[str, Tuple[Tuple[str, ...], ...]]] = []
     with open(_DRUG_RULES_PATH, "rt", encoding="utf-8") as _rf:
         for _row in _csv.DictReader(_rf, delimiter="\t"):
             _ds = (_row.get("dataset") or "").strip()
             _rt = (_row.get("rule") or "").strip()
             if _ds and _rt:
-                _parsed = amr_rule.parse_rule(_rt)
+                _parsed = tuple(tuple(g) for g in amr_rule.parse_rule(_rt))
                 _DRUG_RULES_BY_DATASET[_ds] = _parsed
                 if "__" in _ds:
-                    _DRUG_RULES_BY_DRUG.setdefault(_ds.split("__", 1)[1], _parsed)
+                    _sp_key, _dr_key = _ds.split("__", 1)
+                    if _sp_key == "mycobacterium_tuberculosis":
+                        _mtb_rules_pending.append((_dr_key, _parsed))
+                    else:
+                        _DRUG_RULES_BY_DRUG.setdefault(_dr_key, _parsed)
+    for _dr_key, _parsed in _mtb_rules_pending:
+        _DRUG_RULES_BY_DRUG.setdefault(_dr_key, _parsed)
+
+
+def _norm_slug(text: str) -> str:
+    t = "".join(c if (c.isascii() and c.isalnum()) else "_" for c in text.strip().lower())
+    return "_".join(p for p in t.split("_") if p)
+
+
+def resolve_catalog_rule(
+    species_slug: str,
+    drug_slug: str,
+    rule_tokens: Optional[Sequence[str]] = None,
+) -> Tuple[Tuple[str, ...], ...]:
+    """Resolve species-specific `drug_rules.tsv` rule cleanly without cross-species C: mismatch."""
+    if rule_tokens is not None:
+        # CNF rule with a single OR-group: `((tok1, tok2, ...),)` matching `amr_rule.parse_rule`.
+        or_tokens: List[str] = []
+        for tok in rule_tokens:
+            if tok.startswith(("C:", "S:")):
+                or_tokens.append(tok)
+            else:
+                or_tokens.append(f"S:{tok}")
+                or_tokens.append(f"C:{tok}")
+        return (tuple(or_tokens),)
+
+    sp = _norm_slug(species_slug)
+    dr = _norm_slug(drug_slug)
+    ds_key = f"{sp}__{dr}"
+    rule = _DRUG_RULES_BY_DATASET.get(ds_key)
+    if rule is not None:
+        return rule
+    # Never let M. tuberculosis inherit a non-MTB C: class-only rule from `_DRUG_RULES_BY_DRUG`.
+    if sp == "mycobacterium_tuberculosis":
+        fb = DRUG_CLASS_FALLBACK.get(dr, (dr.upper(),))
+        return (tuple(f"S:{t}" for t in fb),)
+    rule = _DRUG_RULES_BY_DRUG.get(dr)
+    if rule is not None:
+        return rule
+    fb = DRUG_CLASS_FALLBACK.get(dr, (dr.upper().replace("_", " "),))
+    return (tuple(f"{pref}:{t}" for t in fb for pref in ("S", "C")),)
 
 
 def evaluate_catalog_rule(
@@ -236,24 +297,9 @@ def evaluate_catalog_rule(
     *,
     catalog_v2: bool = False,
 ) -> int:
-    """Return 1 if AMRFinderPlus calls resistance under v1 or Wave 8E `--catalog-v2`, else 0."""
+    """Return 1 if AMRFinderPlus/TB-Profiler calls resistance under v1 or Wave 8E `--catalog-v2`, else 0."""
     norm_rows = [_normalize_amr_row(r) for r in rows]
-    if rule_tokens is not None:
-        # CNF rule with a single OR-group: `((tok1, tok2, ...),)` matching `amr_rule.parse_rule`.
-        or_tokens: List[str] = []
-        for tok in rule_tokens:
-            if tok.startswith(("C:", "S:")):
-                or_tokens.append(tok)
-            else:
-                or_tokens.append(f"S:{tok}")
-                or_tokens.append(f"C:{tok}")
-        rule = (tuple(or_tokens),)
-    else:
-        ds_key = f"{species_slug}__{drug_slug}"
-        rule = _DRUG_RULES_BY_DATASET.get(ds_key) or _DRUG_RULES_BY_DRUG.get(drug_slug)
-        if rule is None:
-            fb = DRUG_CLASS_FALLBACK.get(drug_slug, (drug_slug.upper().replace("_", " "),))
-            rule = (tuple(f"{pref}:{t}" for t in fb for pref in ("S", "C")),)
+    rule = resolve_catalog_rule(species_slug, drug_slug, rule_tokens=rule_tokens)
     called = amr_rule.program_call(
         norm_rows,
         rule,
@@ -265,6 +311,58 @@ def evaluate_catalog_rule(
     return 1 if called else 0
 
 
+def build_block0_catalog_v2_matrix(
+    amr_rows_by_sample: Sequence[Sequence[Dict[str, str]]],
+    train_idx: np.ndarray,
+    test_idx: np.ndarray,
+    species_slug: str,
+    drug_slug: str,
+    rule_tokens: Optional[Sequence[str]] = None,
+) -> Tuple[np.ndarray, np.ndarray, str]:
+    """Expose `known_gene_v2` as an explicit separate Block 0 `(n, 1)` matrix (`X_block0`).
+
+    Keeps the causal catalog anchor in its own L2 penalty block so regularization
+    across 200+ correlated Block-1 genes never dilutes `known_gene_v2`.
+    """
+    rule = resolve_catalog_rule(species_slug, drug_slug, rule_tokens=rule_tokens)
+    X_tr = np.zeros((len(train_idx), 1), dtype=np.float64)
+    for r, i in enumerate(train_idx):
+        X_tr[r, 0] = float(
+            evaluate_catalog_rule(
+                amr_rows_by_sample[int(i)],
+                species_slug,
+                drug_slug,
+                rule_tokens=rule_tokens,
+                catalog_v2=True,
+            )
+        )
+    X_te = np.zeros((len(test_idx), 1), dtype=np.float64)
+    for r, i in enumerate(test_idx):
+        X_te[r, 0] = float(
+            evaluate_catalog_rule(
+                amr_rows_by_sample[int(i)],
+                species_slug,
+                drug_slug,
+                rule_tokens=rule_tokens,
+                catalog_v2=True,
+            )
+        )
+    fp = hashlib.sha256(
+        json.dumps(
+            {
+                "block": "block0_known_gene_v2",
+                "species": _norm_slug(species_slug),
+                "drug": _norm_slug(drug_slug),
+                "rule": amr_rule.format_rule(rule),
+                "train_hits": int(np.sum(X_tr > 0.5)),
+                "n_train": int(len(train_idx)),
+            },
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+    return X_tr, X_te, fp
+
+
 def build_block1_amr_matrix(
     amr_rows_by_sample: Sequence[Sequence[Dict[str, str]]],
     train_idx: np.ndarray,
@@ -274,8 +372,9 @@ def build_block1_amr_matrix(
     rule_tokens: Optional[Sequence[str]] = None,
     *,
     min_support: int = 2,
+    include_catalog_v2: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray, str]:
-    """Fit Block 1 (AMRFinderPlus allele + subclass + Layer-2 intactness + catalog-v2) on `train_idx` only."""
+    """Fit Block 1 (AMRFinderPlus allele + subclass + Layer-2 intactness [+ optional catalog-v2]) on `train_idx` only."""
     def _tokens_for(rows: Sequence[Dict[str, str]]) -> set[str]:
         toks: set[str] = set()
         for raw_row in rows:
@@ -296,7 +395,7 @@ def build_block1_amr_matrix(
                     p = part.strip()
                     if p:
                         toks.add(f"sub::{p}")
-        if evaluate_catalog_rule(rows, species_slug, drug_slug, rule_tokens, catalog_v2=True):
+        if include_catalog_v2 and evaluate_catalog_rule(rows, species_slug, drug_slug, rule_tokens, catalog_v2=True):
             toks.add("rule::catalog_v2")
         return toks
 
@@ -308,7 +407,7 @@ def build_block1_amr_matrix(
         for t in s:
             counts[t] = counts.get(t, 0) + 1
 
-    vocab = sorted(t for t, c in counts.items() if c >= min_support or t == "rule::catalog_v2")
+    vocab = sorted(t for t, c in counts.items() if c >= min_support or (include_catalog_v2 and t == "rule::catalog_v2"))
     col_of = {t: j for j, t in enumerate(vocab)}
     p = len(vocab)
     X_tr = np.zeros((len(train_idx), p), dtype=np.float64)
@@ -325,8 +424,37 @@ def build_block1_amr_matrix(
             if j is not None:
                 X_te[r, j] = 1.0
 
-    fp = hashlib.sha256(json.dumps({"block": "block1_amr", "vocab": vocab}, sort_keys=True).encode()).hexdigest()
+    fp = hashlib.sha256(
+        json.dumps({"block": "block1_amr", "include_catalog_v2": include_catalog_v2, "vocab": vocab}, sort_keys=True).encode()
+    ).hexdigest()
     return X_tr, X_te, fp
+
+
+def build_block0_kg_plus_b1_matrices(
+    amr_rows_by_sample: Sequence[Sequence[Dict[str, str]]],
+    train_idx: np.ndarray,
+    test_idx: np.ndarray,
+    species_slug: str,
+    drug_slug: str,
+    rule_tokens: Optional[Sequence[str]] = None,
+    *,
+    min_support: int = 2,
+) -> Tuple[np.ndarray, np.ndarray, str, np.ndarray, np.ndarray, str]:
+    """Return separate `(X_block0_tr, X_block0_te, fp0, X_block1_tr, X_block1_te, fp1)` arrays for `block0_kg_plus_b1`."""
+    X_b0_tr, X_b0_te, fp0 = build_block0_catalog_v2_matrix(
+        amr_rows_by_sample, train_idx, test_idx, species_slug, drug_slug, rule_tokens=rule_tokens
+    )
+    X_b1_tr, X_b1_te, fp1 = build_block1_amr_matrix(
+        amr_rows_by_sample,
+        train_idx,
+        test_idx,
+        species_slug,
+        drug_slug,
+        rule_tokens=rule_tokens,
+        min_support=min_support,
+        include_catalog_v2=False,
+    )
+    return X_b0_tr, X_b0_te, fp0, X_b1_tr, X_b1_te, fp1
 
 
 def cmh_screen_scores(
@@ -609,6 +737,8 @@ class Area4BBinaryFitResult:
     conformal: Any
     state_fingerprints: Dict[str, str]
     pi_train: float
+    candidate_block_names: Tuple[str, ...] = ()
+    guard_info: Optional[Dict[str, Any]] = None
 
 
 def fit_and_score_area4b_binary(
@@ -620,12 +750,15 @@ def fit_and_score_area4b_binary(
     *,
     inner_k: int = 5,
     lambda_grid: Sequence[float] = pm_compare.BLOCK_LAMBDA_GRID,
+    block2_guard_1se: bool = True,
+    guard_se_mult: float = 1.0,
+    guarded_from_index: Optional[int] = None,
 ) -> Area4BBinaryFitResult:
-    """Fit Wave 7B `block_l2_full` + Wave 8D fixed-temperature Platt/LSWC strictly on `train_idx`.
+    """Fit Area 4B-v2 `block0_kg_plus_b1` (+ 1-SE guarded Block 2) + Wave 8D Platt/LSWC strictly on `train_idx`.
 
     Guarantees ZERO outer test reads during feature fitting, inner-CV block-lambda
-    selection, fixed-temperature OOF calibration, Platt scaling, and conformal
-    nonconformity scoring.
+    selection, 1-SE Block-2 gating, fixed-temperature OOF calibration, Platt scaling,
+    and conformal nonconformity scoring.
     """
     n_total = len(y_all)
     tr_idx = np.asarray(train_idx, dtype=np.int64)
@@ -645,7 +778,13 @@ def fit_and_score_area4b_binary(
 
     fo = {"fold": 0, "train": train_mask, "test": test_mask, "inner": inner_full}
     arm_specs = [spec for _, spec in block_specs]
-    block_names = tuple(name for name, _ in block_specs)
+    candidate_block_names = tuple(name for name, _ in block_specs)
+
+    eff_guard_idx = guarded_from_index
+    if eff_guard_idx is None and block2_guard_1se:
+        b2_idx = next((i for i, nm in enumerate(candidate_block_names) if nm.startswith("block2")), None)
+        if b2_idx is not None and b2_idx >= 1:
+            eff_guard_idx = b2_idx
 
     fold_row, te_probs_raw, fit_state = pm_compare.evaluate_block_l2_fold(
         arm_specs,
@@ -655,10 +794,15 @@ def fit_and_score_area4b_binary(
         lambda_grid=lambda_grid,
         search="auto",
         max_sweeps=3,
+        guarded_from_index=eff_guard_idx,
+        guard_se_mult=guard_se_mult,
     )
     picked_lambdas = tuple(float(x) for x in fit_state["picked_lambdas"])
+    active_indices = tuple(int(i) for i in fit_state.get("active_block_indices", tuple(range(len(arm_specs)))))
+    active_specs = [arm_specs[idx] for idx in active_indices]
+    active_block_names = tuple(candidate_block_names[idx] for idx in active_indices)
 
-    # Compute FIXED-TEMPERATURE inner OOF probabilities strictly at `picked_lambdas` (Wave 8D guardrail).
+    # Compute FIXED-TEMPERATURE inner OOF probabilities strictly at `picked_lambdas` on active blocks (Wave 8D guardrail).
     oof_probs_raw = np.full(len(tr_idx), float(np.mean(y_tr)), dtype=np.float64)
     local_pos = {int(g_i): l_i for l_i, g_i in enumerate(tr_idx)}
     for j in range(eff_k):
@@ -673,7 +817,7 @@ def fit_and_score_area4b_binary(
             continue
         tr_blocks = []
         va_blocks = []
-        for spec in arm_specs:
+        for spec in active_specs:
             Xb_tr, Xb_va, _ = spec.fit_transform_pair(in_tr, in_va, y_in_tr)
             tr_blocks.append(Xb_tr)
             va_blocks.append(Xb_va)
@@ -717,12 +861,14 @@ def fit_and_score_area4b_binary(
         oof_probs_raw=oof_probs_raw,
         oof_probs_platt=oof_probs_platt,
         picked_lambdas=picked_lambdas,
-        block_names=block_names,
+        block_names=active_block_names,
         block_widths=block_widths,
         platt_scaler=platt,
         conformal=conformal,
         state_fingerprints=fps,
         pi_train=pi_train,
+        candidate_block_names=candidate_block_names,
+        guard_info=fit_state.get("guard"),
     )
 
 
@@ -755,14 +901,31 @@ def build_area4b_block_specs(
     extra_reg_matrix: Optional[np.ndarray] = None,
     extra_reg_names: Optional[Sequence[str]] = None,
     structure_sidecar: Optional[Dict[str, Any]] = None,
+    include_block0: bool = True,
+    include_legacy_blocks34: bool = False,
 ) -> List[Tuple[str, CallableBlockArm]]:
-    """Construct the canonical Area 4B multi-block list (Blocks 1, 2, 3+5, 4, optional 6)."""
+    """Construct the Area 4B-v2 multi-block list (`Block 0` + `Block 1` + optional `Block 2`; legacy B3/B4 opt-in)."""
     specs: List[Tuple[str, CallableBlockArm]] = []
 
-    # Block 1: AMRFinderPlus allele + subclass + Layer-2 intactness + Wave 8E `--catalog-v2`.
+    # Block 0: Explicit separate `known_gene_v2` catalog anchor (avoids L2 dilution across Block-1 genes).
+    if include_block0:
+        def _b0(tr_idx: np.ndarray, te_idx: np.ndarray, y_tr: np.ndarray):
+            return build_block0_catalog_v2_matrix(
+                amr_rows_by_sample, tr_idx, te_idx, species_slug, drug_slug, rule_tokens=rule_tokens
+            )
+
+        specs.append(("block0_known_gene_v2", CallableBlockArm("block0_known_gene_v2", _b0)))
+
+    # Block 1: AMRFinderPlus/TB-Profiler allele + subclass + Layer-2 intactness (+ catalog-v2 only if Block 0 off).
     def _b1(tr_idx: np.ndarray, te_idx: np.ndarray, y_tr: np.ndarray):
         return build_block1_amr_matrix(
-            amr_rows_by_sample, tr_idx, te_idx, species_slug, drug_slug, rule_tokens=rule_tokens
+            amr_rows_by_sample,
+            tr_idx,
+            te_idx,
+            species_slug,
+            drug_slug,
+            rule_tokens=rule_tokens,
+            include_catalog_v2=not include_block0,
         )
 
     specs.append(("block1_amr_v2", CallableBlockArm("block1_amr_v2", _b1)))
@@ -790,59 +953,65 @@ def build_area4b_block_specs(
 
         specs.append(("block2_k15_k31_cmh", CallableBlockArm("block2_k15_k31_cmh", _b2)))
 
-    # Block 3 + Block 5: Nonsynonymous protein variants + nonsynonymous burden + site-position context.
-    variants_all = [extract_protein_variants_from_amr(rows) for rows in amr_rows_by_sample]
-    any_variants = any(bool(v) for v in variants_all)
-    if any_variants:
-        def _b3(tr_idx: np.ndarray, te_idx: np.ndarray, y_tr: np.ndarray):
-            tr_v = [variants_all[int(i)] for i in tr_idx]
-            te_v = [variants_all[int(i)] for i in te_idx]
-            tr_genes = sorted({rec["gene"] for iso in tr_v for rec in iso})
-            if not tr_genes:
+    variants_all: Optional[List[List[Dict[str, Any]]]] = None
+    any_variants = False
+    if include_legacy_blocks34 or structure_sidecar is not None:
+        variants_all = [extract_protein_variants_from_amr(rows) for rows in amr_rows_by_sample]
+        any_variants = any(bool(v) for v in variants_all)
+
+    # Retired from default Area 4B-v2 selection; opt-in via `include_legacy_blocks34=True` for backward reproducibility.
+    if include_legacy_blocks34:
+        assert variants_all is not None
+        if any_variants:
+            def _b3(tr_idx: np.ndarray, te_idx: np.ndarray, y_tr: np.ndarray):
+                tr_v = [variants_all[int(i)] for i in tr_idx]
+                te_v = [variants_all[int(i)] for i in te_idx]
+                tr_genes = sorted({rec["gene"] for iso in tr_v for rec in iso})
+                if not tr_genes:
+                    return (
+                        np.zeros((len(tr_idx), 0), dtype=np.float64),
+                        np.zeros((len(te_idx), 0), dtype=np.float64),
+                        "block3_empty",
+                    )
+                enc_pv = pm_features.ProteinVariantEncoder(include_synonymous=False, min_support=2).fit(tr_v)
+                enc_bd = pm_features.BurdenEncoder(tr_genes, include_synonymous=False).fit(tr_v)
+                enc_sp = pm_features.SitePositionContextEncoder(tr_genes, include_synonymous=False).fit(tr_v)
+                parts_tr = [enc_pv.transform(tr_v), enc_bd.transform(tr_v), enc_sp.transform(tr_v)]
+                parts_te = [enc_pv.transform(te_v), enc_bd.transform(te_v), enc_sp.transform(te_v)]
+                nonempty_tr = [p for p in parts_tr if p.shape[1] > 0]
+                nonempty_te = [p for p in parts_te if p.shape[1] > 0]
+                if not nonempty_tr:
+                    return (
+                        np.zeros((len(tr_idx), 0), dtype=np.float64),
+                        np.zeros((len(te_idx), 0), dtype=np.float64),
+                        "block3_empty",
+                    )
+                fp = hashlib.sha256(
+                    (enc_pv.state_fingerprint() + enc_bd.state_fingerprint() + enc_sp.state_fingerprint()).encode()
+                ).hexdigest()
                 return (
-                    np.zeros((len(tr_idx), 0), dtype=np.float64),
-                    np.zeros((len(te_idx), 0), dtype=np.float64),
-                    "block3_empty",
+                    np.ascontiguousarray(np.concatenate(nonempty_tr, axis=1), dtype=np.float64),
+                    np.ascontiguousarray(np.concatenate(nonempty_te, axis=1), dtype=np.float64),
+                    fp,
                 )
-            enc_pv = pm_features.ProteinVariantEncoder(include_synonymous=False, min_support=2).fit(tr_v)
-            enc_bd = pm_features.BurdenEncoder(tr_genes, include_synonymous=False).fit(tr_v)
-            enc_sp = pm_features.SitePositionContextEncoder(tr_genes, include_synonymous=False).fit(tr_v)
-            parts_tr = [enc_pv.transform(tr_v), enc_bd.transform(tr_v), enc_sp.transform(tr_v)]
-            parts_te = [enc_pv.transform(te_v), enc_bd.transform(te_v), enc_sp.transform(te_v)]
-            nonempty_tr = [p for p in parts_tr if p.shape[1] > 0]
-            nonempty_te = [p for p in parts_te if p.shape[1] > 0]
-            if not nonempty_tr:
-                return (
-                    np.zeros((len(tr_idx), 0), dtype=np.float64),
-                    np.zeros((len(te_idx), 0), dtype=np.float64),
-                    "block3_empty",
-                )
-            fp = hashlib.sha256(
-                (enc_pv.state_fingerprint() + enc_bd.state_fingerprint() + enc_sp.state_fingerprint()).encode()
-            ).hexdigest()
-            return (
-                np.ascontiguousarray(np.concatenate(nonempty_tr, axis=1), dtype=np.float64),
-                np.ascontiguousarray(np.concatenate(nonempty_te, axis=1), dtype=np.float64),
-                fp,
+
+            specs.append(("block3_protein_site", CallableBlockArm("block3_protein_site", _b3)))
+
+        def _b4(tr_idx: np.ndarray, te_idx: np.ndarray, y_tr: np.ndarray):
+            return build_block4_reg7c_matrix(
+                amr_rows_by_sample,
+                tr_idx,
+                te_idx,
+                y_tr,
+                extra_reg_matrix=extra_reg_matrix,
+                extra_reg_names=extra_reg_names,
             )
 
-        specs.append(("block3_protein_site", CallableBlockArm("block3_protein_site", _b3)))
-
-    # Block 4: Wave 7C/8B `reg7c_strict` consensus-oriented regulatory/porin/repressor block.
-    def _b4(tr_idx: np.ndarray, te_idx: np.ndarray, y_tr: np.ndarray):
-        return build_block4_reg7c_matrix(
-            amr_rows_by_sample,
-            tr_idx,
-            te_idx,
-            y_tr,
-            extra_reg_matrix=extra_reg_matrix,
-            extra_reg_names=extra_reg_names,
-        )
-
-    specs.append(("block4_reg7c_strict", CallableBlockArm("block4_reg7c_strict", _b4)))
+        specs.append(("block4_reg7c_strict", CallableBlockArm("block4_reg7c_strict", _b4)))
 
     # Block 6 (optional): Wave 9B 3D static pocket proximity + spatial kernel when sidecar provided.
     if structure_sidecar is not None and any_variants:
+        assert variants_all is not None
         sidecar_genes = set(structure_sidecar.get("genes", {}).keys())
 
         def _b6(tr_idx: np.ndarray, te_idx: np.ndarray, y_tr: np.ndarray):

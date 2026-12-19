@@ -73,6 +73,18 @@ pub const AUGLAG_W_EXACT: f64 = 1.0;
 /// `lambda_cens` in Wave 9A `censoradmet_auglag`, in deterministic ascending order.
 pub const AUGLAG_LAMBDAS: [f64; 5] = [0.25, 0.5, 1.0, 2.0, 4.0];
 
+/// Lower bound on the predictive Logistic residual scale `sigma` calibrated by
+/// grouped inner-OOF exact-row interval NLL (`oof-auglag-b1`).
+pub const OOF_SIGMA_MIN: f64 = 0.25;
+
+/// Upper bound on the predictive Logistic residual scale `sigma` calibrated by
+/// grouped inner-OOF exact-row interval NLL (`oof-auglag-b1`).
+pub const OOF_SIGMA_MAX: f64 = 4.0;
+
+/// Fallback predictive Logistic residual scale `sigma` when no finite exact
+/// inner-OOF rows are available.
+pub const OOF_SIGMA_DEFAULT: f64 = 1.0;
+
 pub enum Objective<'a> {
     Logistic {
         y: &'a Bits,
@@ -528,6 +540,99 @@ impl DualHeadMicPrediction {
     pub fn clamped_clinical_resistant(&self, r_above: i32) -> bool {
         self.mu_point_clamped > r_above as f64 + 0.5
     }
+
+    /// Monotone median-invariance conversion `2^mu_latent` in mg/L (zero Jensen bias).
+    pub fn median_mg_per_l(&self) -> f64 {
+        2.0_f64.powf(self.mu_latent)
+    }
+
+    /// Monotone median-invariance conversion `2^mu_point_clamped` in mg/L (zero Jensen bias).
+    pub fn clamped_median_mg_per_l(&self) -> f64 {
+        2.0_f64.powf(self.mu_point_clamped)
+    }
+}
+
+/// Calibrates the Logistic predictive residual scale `sigma` strictly on exact
+/// rows (`censor[i] == Censor::Exact`) inside `mask` by minimizing mean exact
+/// interval NLL `aft_interval_nll(pred[i], value[i], Censor::Exact, sigma)` over
+/// `[OOF_SIGMA_MIN, OOF_SIGMA_MAX]` via deterministic log-grid bracket +
+/// golden-section search.
+///
+/// Reads ONLY indices inside `mask` (outer-label poisoning invariant). Returns
+/// `(sigma, n_exact_used, exact_mean_nll)`. If `mask` contains no finite exact
+/// rows, returns `(OOF_SIGMA_DEFAULT, 0, f64::NAN)`.
+pub fn calibrate_exact_row_sigma(
+    pred: &[f64],
+    value: &[f64],
+    censor: &[Censor],
+    mask: &Bits,
+) -> (f64, usize, f64) {
+    assert_eq!(pred.len(), value.len());
+    assert_eq!(pred.len(), censor.len());
+    let mut pairs: Vec<(f64, f64)> = Vec::new();
+    for i in mask.iter_ones() {
+        if censor[i] == Censor::Exact && pred[i].is_finite() && value[i].is_finite() {
+            pairs.push((pred[i], value[i]));
+        }
+    }
+    if pairs.is_empty() {
+        return (OOF_SIGMA_DEFAULT, 0, f64::NAN);
+    }
+    let obj = |ln_s: f64| -> f64 {
+        let s = ln_s.exp();
+        let sum: f64 = pairs
+            .iter()
+            .map(|&(f, v)| aft_interval_nll(f, v, Censor::Exact, s))
+            .sum();
+        sum / pairs.len() as f64
+    };
+    const N_GRID: usize = 32;
+    let lo_ln = OOF_SIGMA_MIN.ln();
+    let hi_ln = OOF_SIGMA_MAX.ln();
+    let step = (hi_ln - lo_ln) / N_GRID as f64;
+    let mut best_k = 0usize;
+    let mut best_val = f64::INFINITY;
+    for k in 0..=N_GRID {
+        let x = lo_ln + step * k as f64;
+        let v = obj(x);
+        if v < best_val {
+            best_val = v;
+            best_k = k;
+        }
+    }
+    let mut a = lo_ln + step * best_k.saturating_sub(1) as f64;
+    let mut b = lo_ln + step * (best_k + 1).min(N_GRID) as f64;
+    let phi = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let mut c = b - phi * (b - a);
+    let mut d = a + phi * (b - a);
+    let mut fc = obj(c);
+    let mut fd = obj(d);
+    for _ in 0..48 {
+        if fc <= fd {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - phi * (b - a);
+            fc = obj(c);
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + phi * (b - a);
+            fd = obj(d);
+        }
+    }
+    let mid = 0.5 * (a + b);
+    let fmid = obj(mid);
+    let (best_ln, best_nll) = if fc < fmid && fc <= fd {
+        (c, fc)
+    } else if fd < fmid {
+        (d, fd)
+    } else {
+        (mid, fmid)
+    };
+    let sigma = best_ln.exp().clamp(OOF_SIGMA_MIN, OOF_SIGMA_MAX);
+    (sigma, pairs.len(), best_nll)
 }
 
 impl PlateBounds {
@@ -2478,5 +2583,170 @@ mod tests {
         let b_clean = compute_guarded_plate_bounds(&value_clean, &censor, &train_mask, Some(1));
         let b_poison = compute_guarded_plate_bounds(&value, &censor, &train_mask, Some(1));
         assert_eq!(b_clean, b_poison);
+    }
+
+    #[test]
+    fn auglag_feasible_region_gradient_and_hessian_are_identically_zero_while_aft_drifts() {
+        for &lambda_cens in &AUGLAG_LAMBDAS {
+            for &v in &[-3.0, 0.0, 2.0, 5.0] {
+                // AtMost(v): feasible region is f <= v (including exact boundary f == v).
+                for &f in &[v - 5.0, v - 0.5, v] {
+                    let loss =
+                        auglag_censored_loss(f, v, Censor::AtMost, AUGLAG_W_EXACT, lambda_cens);
+                    let (g, h) = auglag_censored_grad_hess(
+                        f,
+                        v,
+                        Censor::AtMost,
+                        AUGLAG_W_EXACT,
+                        lambda_cens,
+                    );
+                    assert_eq!(loss, 0.0, "AtMost feasible loss must be 0 at f={f}, v={v}");
+                    assert_eq!(
+                        (g, h),
+                        (0.0, 0.0),
+                        "AtMost feasible (g, h) must be (0, 0) at f={f}, v={v}"
+                    );
+                    // Contrast with Logistic-AFT: strictly positive gradient even deep inside feasible region.
+                    let (aft_g, _) = aft_interval_grad_hess(f, v, Censor::AtMost, 1.0);
+                    assert!(
+                        aft_g > 0.0,
+                        "Logistic-AFT AtMost must exhibit strictly positive tail gradient at f={f}, v={v}"
+                    );
+                }
+                // Violated AtMost(v): f > v has strictly positive gradient lambda_cens * (f - v).
+                let (g_viol, h_viol) = auglag_censored_grad_hess(
+                    v + 0.75,
+                    v,
+                    Censor::AtMost,
+                    AUGLAG_W_EXACT,
+                    lambda_cens,
+                );
+                assert!((g_viol - lambda_cens * 0.75).abs() < 1e-12);
+                assert_eq!(h_viol, lambda_cens);
+
+                // Above(v): true step >= v + 1, so feasible region is f >= v + 1 (including f == v + 1).
+                for &f in &[v + 1.0, v + 1.5, v + 6.0] {
+                    let loss =
+                        auglag_censored_loss(f, v, Censor::Above, AUGLAG_W_EXACT, lambda_cens);
+                    let (g, h) =
+                        auglag_censored_grad_hess(f, v, Censor::Above, AUGLAG_W_EXACT, lambda_cens);
+                    assert_eq!(loss, 0.0, "Above feasible loss must be 0 at f={f}, v={v}");
+                    assert_eq!(
+                        (g, h),
+                        (0.0, 0.0),
+                        "Above feasible (g, h) must be (0, 0) at f={f}, v={v}"
+                    );
+                    // Contrast with Logistic-AFT: strictly negative gradient even deep inside feasible region.
+                    let (aft_g, _) = aft_interval_grad_hess(f, v, Censor::Above, 1.0);
+                    assert!(
+                        aft_g < 0.0,
+                        "Logistic-AFT Above must exhibit strictly negative tail gradient at f={f}, v={v}"
+                    );
+                }
+                // Violated Above(v): f < v + 1 has strictly negative gradient lambda_cens * (f - (v + 1)).
+                let (g_viol, h_viol) = auglag_censored_grad_hess(
+                    v + 0.25,
+                    v,
+                    Censor::Above,
+                    AUGLAG_W_EXACT,
+                    lambda_cens,
+                );
+                assert!((g_viol - (-lambda_cens * 0.75)).abs() < 1e-12);
+                assert_eq!(h_viol, lambda_cens);
+            }
+        }
+    }
+
+    #[test]
+    fn exact_row_sigma_calibration_minimizes_exact_nll_and_is_outer_poison_invariant() {
+        // 8 exact rows with moderate residuals (~1.5 dilutions), 2 censored rows, and 2 outer test rows.
+        let value = vec![
+            0.0, 1.0, 2.0, -1.0, 0.0, 1.0, 2.0, -1.0, -3.0, 5.0, 0.0, 1.0,
+        ];
+        let censor = vec![
+            Censor::Exact,
+            Censor::Exact,
+            Censor::Exact,
+            Censor::Exact,
+            Censor::Exact,
+            Censor::Exact,
+            Censor::Exact,
+            Censor::Exact,
+            Censor::AtMost,
+            Censor::Above,
+            Censor::Exact,
+            Censor::Exact,
+        ];
+        let pred_large = vec![
+            1.6, -0.5, 3.7, -2.5, -1.4, 2.6, 0.4, 0.5, 999.0, -999.0, 0.0, 1.0,
+        ];
+        let pred_small = vec![
+            0.2, 0.9, 2.1, -0.8, -0.1, 1.2, 1.9, -1.1, 999.0, -999.0, 0.0, 1.0,
+        ];
+        let mask = Bits::from_indices(12, 0..10);
+
+        let (s_large, n_ex_l, nll_l) =
+            calibrate_exact_row_sigma(&pred_large, &value, &censor, &mask);
+        let (s_small, n_ex_s, nll_s) =
+            calibrate_exact_row_sigma(&pred_small, &value, &censor, &mask);
+        assert_eq!(n_ex_l, 8);
+        assert_eq!(n_ex_s, 8);
+        assert!(
+            s_large > s_small,
+            "larger exact residuals must yield larger sigma: {s_large} vs {s_small}"
+        );
+        assert!((OOF_SIGMA_MIN..=OOF_SIGMA_MAX).contains(&s_large));
+        assert!((OOF_SIGMA_MIN..=OOF_SIGMA_MAX).contains(&s_small));
+        assert!(nll_l.is_finite() && nll_s.is_finite());
+
+        // Check calibrated sigma achieves minimum exact-row NLL against perturbations.
+        for &alt in &[OOF_SIGMA_MIN, s_large * 0.5, s_large * 1.5, OOF_SIGMA_MAX] {
+            let alt_nll: f64 = (0..8)
+                .map(|i| aft_interval_nll(pred_large[i], value[i], Censor::Exact, alt))
+                .sum::<f64>()
+                / 8.0;
+            assert!(
+                nll_l <= alt_nll + 1e-9,
+                "calibrated sigma {s_large} (nll={nll_l}) beaten by {alt} (nll={alt_nll})"
+            );
+        }
+
+        // Outer-label poisoning invariance: poisoning outside-mask indices (10, 11) and censored rows (8, 9)
+        // must produce bit-for-bit identical sigma and NLL.
+        let mut value_poison = value.clone();
+        let mut pred_poison = pred_large.clone();
+        value_poison[8] = f64::NAN;
+        value_poison[9] = f64::NAN;
+        value_poison[10] = 999.0;
+        value_poison[11] = -999.0;
+        pred_poison[8] = f64::NAN;
+        pred_poison[9] = f64::NAN;
+        pred_poison[10] = f64::NAN;
+        pred_poison[11] = f64::NAN;
+        let (s_p, n_p, nll_p) =
+            calibrate_exact_row_sigma(&pred_poison, &value_poison, &censor, &mask);
+        assert_eq!(s_large.to_bits(), s_p.to_bits());
+        assert_eq!(n_ex_l, n_p);
+        assert_eq!(nll_l.to_bits(), nll_p.to_bits());
+
+        // No exact rows in mask -> clean fallback to OOF_SIGMA_DEFAULT.
+        let cens_only = Bits::from_indices(12, 8..10);
+        let (s_def, n_def, nll_def) =
+            calibrate_exact_row_sigma(&pred_large, &value, &censor, &cens_only);
+        assert_eq!(s_def, OOF_SIGMA_DEFAULT);
+        assert_eq!(n_def, 0);
+        assert!(nll_def.is_nan());
+
+        // Monotone median-invariance helper checks.
+        let bounds = PlateBounds {
+            l_plate: -2.0,
+            u_plate: 4.0,
+        };
+        let dh = bounds.dual_head_predict(3.0, s_large);
+        assert!((dh.median_mg_per_l() - 8.0).abs() < 1e-12);
+        assert!((dh.clamped_median_mg_per_l() - 8.0).abs() < 1e-12);
+        let dh_hi = bounds.dual_head_predict(6.0, s_large);
+        assert!((dh_hi.median_mg_per_l() - 64.0).abs() < 1e-12);
+        assert!((dh_hi.clamped_median_mg_per_l() - 16.0).abs() < 1e-12);
     }
 }

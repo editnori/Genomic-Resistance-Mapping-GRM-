@@ -90,9 +90,16 @@ pub const PROB_CLIP_EPS: f64 = 1e-6;
 pub const PRIMARY_CLINICAL_COST_RATIO: f64 = 3.0;
 /// Wave 8D high-acuity asymmetric clinical error-cost ratio (`C_FN : C_FP = 5:1`, `t* = 1/6`).
 pub const HIGH_ACUITY_COST_RATIO: f64 = 5.0;
+/// Area 4B-v2 default symmetric conformal error level (`alpha_r = alpha_s = 0.10`).
+pub const CONFORMAL_V2_DEFAULT_ALPHA: f64 = 0.10;
+/// Area 4B-v2 asymmetric clinical risk preset resistant error level (`alpha_r = 0.05`).
+pub const CONFORMAL_V2_ASYM_ALPHA_R: f64 = 0.05;
+/// Area 4B-v2 asymmetric clinical risk preset susceptible error level (`alpha_s = 0.10`).
+pub const CONFORMAL_V2_ASYM_ALPHA_S: f64 = 0.10;
 
 static SINK: OnceLock<PathBuf> = OnceLock::new();
 static CLINICAL_CAL: OnceLock<ClinicalCalibrationConfig> = OnceLock::new();
+static CONFORMAL_V2_NONEMPTY: OnceLock<bool> = OnceLock::new();
 
 #[cfg(test)]
 type Captured = Option<Vec<(String, String)>>;
@@ -101,6 +108,7 @@ type Captured = Option<Vec<(String, String)>>;
 thread_local! {
     static CAPTURED: std::cell::RefCell<Captured> = const { std::cell::RefCell::new(None) };
     static TEST_CLINICAL_CAL: std::cell::RefCell<Option<ClinicalCalibrationConfig>> = const { std::cell::RefCell::new(None) };
+    static TEST_CONFORMAL_V2_NONEMPTY: std::cell::RefCell<Option<bool>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Opt-in Wave 8D clinical probability calibration, Bayes prior-odds shift,
@@ -168,6 +176,80 @@ pub(crate) fn with_clinical_calibration<R>(
     TEST_CLINICAL_CAL.with(|c| *c.borrow_mut() = Some(cfg));
     let _reset = Reset;
     f()
+}
+
+/// Opt-in Area 4B-v2 non-empty Mondrian guard (`{}` -> `{R, S}`).
+/// Off by default so all existing rev14 `grm-selective-v1` outputs stay
+/// byte-for-byte identical when not explicitly enabled.
+pub fn enable_conformal_v2_nonempty() -> Result<()> {
+    CONFORMAL_V2_NONEMPTY
+        .set(true)
+        .map_err(|_| anyhow::anyhow!("conformal v2 non-empty guard is already set"))
+}
+
+/// Whether the opt-in Area 4B-v2 non-empty Mondrian guard (`{}` -> `{R, S}`) is active.
+pub fn conformal_v2_nonempty_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(flag) = TEST_CONFORMAL_V2_NONEMPTY.with(|c| *c.borrow()) {
+        return flag;
+    }
+    CONFORMAL_V2_NONEMPTY.get().copied().unwrap_or(false)
+}
+
+#[cfg(test)]
+pub(crate) fn with_conformal_v2_nonempty<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_CONFORMAL_V2_NONEMPTY.with(|c| *c.borrow_mut() = None);
+        }
+    }
+    TEST_CONFORMAL_V2_NONEMPTY.with(|c| *c.borrow_mut() = Some(enabled));
+    let _reset = Reset;
+    f()
+}
+
+/// Area 4B-v2 non-empty conformal set guard: maps an empty prediction set
+/// `(false, false)` (`{}`) to conservative abstention `(true, true)` (`{R, S}`),
+/// preserving singletons `(true, false)` / `(false, true)` and `{R, S}` verbatim.
+#[inline]
+pub fn apply_nonempty_conformal_guard(has_r: bool, has_s: bool) -> (bool, bool) {
+    if !has_r && !has_s {
+        (true, true)
+    } else {
+        (has_r, has_s)
+    }
+}
+
+/// Area 4B-v2 risk presets for opt-in non-empty Mondrian conformal calibration.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ConformalV2Preset {
+    /// Standard symmetric class-conditional risk (`alpha_r = 0.10`, `alpha_s = 0.10`).
+    Symmetric,
+    /// Asymmetric clinical risk (`alpha_r = 0.05`, `alpha_s = 0.10`).
+    AsymmetricClinical,
+    /// Explicit class-conditional risk pair `(alpha_r, alpha_s)`.
+    Custom { alpha_r: f64, alpha_s: f64 },
+}
+
+impl ConformalV2Preset {
+    /// Returns `(alpha_r, alpha_s)` after validating both lie strictly in `(0, 1)`.
+    pub fn alphas(self) -> Result<(f64, f64)> {
+        let (ar, as_) = match self {
+            Self::Symmetric => (CONFORMAL_V2_DEFAULT_ALPHA, CONFORMAL_V2_DEFAULT_ALPHA),
+            Self::AsymmetricClinical => (CONFORMAL_V2_ASYM_ALPHA_R, CONFORMAL_V2_ASYM_ALPHA_S),
+            Self::Custom { alpha_r, alpha_s } => (alpha_r, alpha_s),
+        };
+        ensure!(
+            ar.is_finite() && ar > 0.0 && ar < 1.0,
+            "alpha_r must be finite and strictly in (0, 1), got {ar}"
+        );
+        ensure!(
+            as_.is_finite() && as_ > 0.0 && as_ < 1.0,
+            "alpha_s must be finite and strictly in (0, 1), got {as_}"
+        );
+        Ok((ar, as_))
+    }
 }
 
 /// Turns the selective-calling experiment on for this process. `dir` is created
@@ -1303,6 +1385,158 @@ pub fn lswc_conformal_quantile(
     None
 }
 
+/// Side-by-side summary of an Area 4B-v2 non-empty Mondrian conformal evaluation
+/// (zero test-prevalence dependence, guaranteed `empty_rate == 0.0`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NonEmptyMondrianSummary {
+    pub n: usize,
+    pub n_r: usize,
+    pub n_s: usize,
+    pub alpha_r: f64,
+    pub alpha_s: f64,
+    pub coverage: f64,
+    pub cov_r: Option<f64>,
+    pub cov_s: Option<f64>,
+    pub class_gap: Option<f64>,
+    pub empty_rate: f64,
+    pub singleton_rate: f64,
+    pub abstain_rate: f64,
+    pub vme_called: Option<f64>,
+    pub me_called: Option<f64>,
+    pub vme_all: f64,
+    pub me_all: f64,
+}
+
+/// Opt-in Area 4B-v2 fold-safe fixed-temperature Platt + non-empty Mondrian
+/// conformal predictor (Rust parity mirror of `scripts/selective/calibration.py`).
+///
+/// Fit strictly on outer training-fold OOF `(scores, labels)` with zero reads from
+/// outer test labels or test prevalence. Maps any empty set `{}` to conservative
+/// abstention `{R, S}` so `empty_rate == 0.0` identically.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NonEmptyMondrianCalibrator {
+    pub platt: PlattScaler,
+    pub nc_r: Vec<f64>,
+    pub nc_s: Vec<f64>,
+}
+
+impl NonEmptyMondrianCalibrator {
+    /// Fit strictly on outer training-fold OOF `(oof_scores_train, y_train)`.
+    pub fn fit(oof_scores_train: &[f64], y_train: &[bool]) -> Self {
+        assert_eq!(
+            oof_scores_train.len(),
+            y_train.len(),
+            "NonEmptyMondrianCalibrator length mismatch"
+        );
+        let platt = PlattScaler::fit(oof_scores_train, y_train);
+        let mut nc_r = Vec::new();
+        let mut nc_s = Vec::new();
+        for (&s, &y) in oof_scores_train.iter().zip(y_train) {
+            let p_cal = platt.transform(s);
+            if y {
+                nc_r.push(1.0 - p_cal);
+            } else {
+                nc_s.push(p_cal);
+            }
+        }
+        nc_r.sort_by(f64::total_cmp);
+        nc_s.sort_by(f64::total_cmp);
+        Self { platt, nc_r, nc_s }
+    }
+
+    /// Finite-sample class-conditional Mondrian quantiles `(q_r, q_s)`.
+    pub fn thresholds(&self, alpha_r: f64, alpha_s: f64) -> Result<(Option<f64>, Option<f64>)> {
+        let (ar, as_) = ConformalV2Preset::Custom { alpha_r, alpha_s }.alphas()?;
+        let q_r = conformal_quantile(&self.nc_r, ar);
+        let q_s = conformal_quantile(&self.nc_s, as_);
+        Ok((q_r, q_s))
+    }
+
+    /// Predicts a single non-empty Mondrian set `(has_r, has_s)` with `{}` -> `{R, S}`.
+    pub fn predict_set(&self, score_test: f64, alpha_r: f64, alpha_s: f64) -> Result<(bool, bool)> {
+        let (q_r, q_s) = self.thresholds(alpha_r, alpha_s)?;
+        let p_cal = self.platt.transform(score_test);
+        let raw_r = q_r.is_none_or(|q| (1.0 - p_cal) <= q + 1e-15);
+        let raw_s = q_s.is_none_or(|q| p_cal <= q + 1e-15);
+        Ok(apply_nonempty_conformal_guard(raw_r, raw_s))
+    }
+
+    /// Evaluates held-out `(scores_test, y_test)` under `preset` with zero test-label
+    /// influence on calibration and guaranteed `empty_rate == 0.0`.
+    pub fn evaluate(
+        &self,
+        scores_test: &[f64],
+        y_test: &[bool],
+        preset: ConformalV2Preset,
+    ) -> Result<NonEmptyMondrianSummary> {
+        ensure!(
+            !scores_test.is_empty() && scores_test.len() == y_test.len(),
+            "scores_test and y_test must be non-empty and equal length"
+        );
+        let (alpha_r, alpha_s) = preset.alphas()?;
+        let (q_r, q_s) = self.thresholds(alpha_r, alpha_s)?;
+        let mut tally = CallTally::default();
+        let mut cov_r_hits = 0usize;
+        let mut cov_s_hits = 0usize;
+        for (&s, &truth_r) in scores_test.iter().zip(y_test) {
+            let p_cal = self.platt.transform(s);
+            let raw_r = q_r.is_none_or(|q| (1.0 - p_cal) <= q + 1e-15);
+            let raw_s = q_s.is_none_or(|q| p_cal <= q + 1e-15);
+            let (has_r, has_s) = apply_nonempty_conformal_guard(raw_r, raw_s);
+            if truth_r && has_r {
+                cov_r_hits += 1;
+            } else if !truth_r && has_s {
+                cov_s_hits += 1;
+            }
+            tally.record_conformal(truth_r, has_r, has_s);
+        }
+        let n = y_test.len();
+        let called_r = tally.tp + tally.fn_;
+        let called_s = tally.tn + tally.fp;
+        let called = called_r + called_s;
+        let cov_r = (tally.n_r > 0).then(|| cov_r_hits as f64 / tally.n_r as f64);
+        let cov_s = (tally.n_s > 0).then(|| cov_s_hits as f64 / tally.n_s as f64);
+        let class_gap = match (cov_r, cov_s) {
+            (Some(cr), Some(cs)) => Some((cr - cs).abs()),
+            _ => None,
+        };
+        Ok(NonEmptyMondrianSummary {
+            n,
+            n_r: tally.n_r,
+            n_s: tally.n_s,
+            alpha_r,
+            alpha_s,
+            coverage: tally.conformal_covered as f64 / n as f64,
+            cov_r,
+            cov_s,
+            class_gap,
+            empty_rate: tally.abstain_reasons.conformal_empty as f64 / n as f64,
+            singleton_rate: called as f64 / n as f64,
+            abstain_rate: tally.abstain_reasons.conformal_both as f64 / n as f64,
+            vme_called: (called_r > 0).then(|| tally.fn_ as f64 / called_r as f64),
+            me_called: (called_s > 0).then(|| tally.fp as f64 / called_s as f64),
+            vme_all: tally.fn_ as f64 / tally.n_r.max(1) as f64,
+            me_all: tally.fp as f64 / tally.n_s.max(1) as f64,
+        })
+    }
+
+    /// Deterministic SHA-256 fingerprint of the training-only calibration state.
+    pub fn state_fingerprint(&self) -> String {
+        let mut ctx = Sha256Context::new(&SHA256);
+        ctx.update(b"grm-nonempty-mondrian-v2:");
+        ctx.update(self.platt.state_fingerprint().as_bytes());
+        ctx.update(&(self.nc_r.len() as u64).to_le_bytes());
+        for &v in &self.nc_r {
+            ctx.update(&v.to_bits().to_le_bytes());
+        }
+        ctx.update(&(self.nc_s.len() as u64).to_le_bytes());
+        for &v in &self.nc_s {
+            ctx.update(&v.to_bits().to_le_bytes());
+        }
+        sha256_hex_finish(ctx)
+    }
+}
+
 /// Per-fold fixed-temperature Platt + LSWC calibration parameters (fit strictly on `T_f`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FoldClinicalCalibration {
@@ -1795,6 +2029,14 @@ impl CallTally {
             (true, true) => self.record_abstain(truth_r, AbstainReason::ConformalBoth),
             (false, false) => self.record_abstain(truth_r, AbstainReason::ConformalEmpty),
         }
+    }
+
+    /// Area 4B-v2 non-empty conformal tally helper: promotes `(false, false)` (`{}`)
+    /// to conservative abstention `(true, true)` (`{R, S}`) so `conformal_empty` is
+    /// always zero while preserving singletons verbatim.
+    pub fn record_conformal_nonempty(&mut self, truth_r: bool, has_r: bool, has_s: bool) {
+        let (nr, ns) = apply_nonempty_conformal_guard(has_r, has_s);
+        self.record_conformal(truth_r, nr, ns);
     }
 
     pub fn add_assign(&mut self, other: &Self) {
@@ -2837,8 +3079,13 @@ pub fn evaluate_split(
                             fold_tally.record_abstain(truth_r, AbstainReason::NullFit);
                         } else {
                             let s = outer_res.scores[p];
-                            let has_r = ct.q_r.is_none_or(|q| (1.0 - s) <= q);
-                            let has_s = ct.q_s.is_none_or(|q| s <= q);
+                            let raw_r = ct.q_r.is_none_or(|q| (1.0 - s) <= q);
+                            let raw_s = ct.q_s.is_none_or(|q| s <= q);
+                            let (has_r, has_s) = if conformal_v2_nonempty_enabled() {
+                                apply_nonempty_conformal_guard(raw_r, raw_s)
+                            } else {
+                                (raw_r, raw_s)
+                            };
                             fold_tally.record_conformal(truth_r, has_r, has_s);
                         }
                     }
@@ -2936,8 +3183,13 @@ pub fn evaluate_split(
                                 fold_tally.record_abstain(truth_r, AbstainReason::NullFit);
                             } else {
                                 let p_cal = fc.platt.transform(outer_res.scores[p]);
-                                let has_r = ct.q_r.is_none_or(|q| (1.0 - p_cal) <= q + 1e-15);
-                                let has_s = ct.q_s.is_none_or(|q| p_cal <= q + 1e-15);
+                                let raw_r = ct.q_r.is_none_or(|q| (1.0 - p_cal) <= q + 1e-15);
+                                let raw_s = ct.q_s.is_none_or(|q| p_cal <= q + 1e-15);
+                                let (has_r, has_s) = if conformal_v2_nonempty_enabled() {
+                                    apply_nonempty_conformal_guard(raw_r, raw_s)
+                                } else {
+                                    (raw_r, raw_s)
+                                };
                                 fold_tally.record_conformal(truth_r, has_r, has_s);
                             }
                         }
@@ -5392,5 +5644,174 @@ mod tests {
             })
             .fold(0.0f64, f64::max);
         assert_eq!(max_diff, 0.0);
+    }
+
+    #[test]
+    fn area4b_v2_nonempty_mondrian_guard_class_quantiles_and_zero_test_label_dependence() {
+        // 1. Opt-in toggle defaults to false so rev14 outputs stay untouched unless enabled.
+        assert!(!conformal_v2_nonempty_enabled());
+        with_conformal_v2_nonempty(true, || {
+            assert!(conformal_v2_nonempty_enabled());
+        });
+        assert!(!conformal_v2_nonempty_enabled());
+
+        // 2. Pure set guard maps {} -> {R, S} while preserving {R}, {S}, and {R, S} verbatim.
+        assert_eq!(apply_nonempty_conformal_guard(false, false), (true, true));
+        assert_eq!(apply_nonempty_conformal_guard(true, false), (true, false));
+        assert_eq!(apply_nonempty_conformal_guard(false, true), (false, true));
+        assert_eq!(apply_nonempty_conformal_guard(true, true), (true, true));
+
+        // 3. CallTally::record_conformal_nonempty converts legacy empty sets into conformal_both
+        // and guarantees conformal_empty == 0 under extreme shift where q_r + q_s < 1.
+        let mut legacy = CallTally::default();
+        let mut guarded = CallTally::default();
+        let cases = [
+            (true, 0.90),  // {R}
+            (false, 0.10), // {S}
+            (true, 0.50),  // raw {} under q_r = 0.20, q_s = 0.20
+            (false, 0.45), // raw {} under q_r = 0.20, q_s = 0.20
+        ];
+        for &(truth_r, s) in &cases {
+            let raw_r = (1.0 - s) <= 0.20;
+            let raw_s = s <= 0.20;
+            legacy.record_conformal(truth_r, raw_r, raw_s);
+            guarded.record_conformal_nonempty(truth_r, raw_r, raw_s);
+        }
+        let acc_legacy = legacy.finish(true);
+        let acc_guarded = guarded.finish(true);
+        assert_eq!(acc_legacy.abstain_reasons.conformal_empty, 2);
+        assert_eq!(acc_guarded.abstain_reasons.conformal_empty, 0);
+        assert_eq!(acc_guarded.abstain_reasons.conformal_both, 2);
+        assert_eq!(acc_guarded.called, acc_legacy.called);
+        assert_eq!(acc_guarded.tp, acc_legacy.tp);
+        assert_eq!(acc_guarded.tn, acc_legacy.tn);
+        // Guarded set coverage strictly improves when empty sets become {R, S}.
+        assert!(
+            acc_guarded
+                .set_true_label_coverage
+                .as_ref()
+                .unwrap()
+                .rate
+                .unwrap()
+                > acc_legacy
+                    .set_true_label_coverage
+                    .as_ref()
+                    .unwrap()
+                    .rate
+                    .unwrap()
+        );
+
+        // 4. NonEmptyMondrianCalibrator: well-separated training fold gives tight q_r + q_s < 1,
+        // forcing empty raw sets on shifted mid-range test scores (0.40..0.60), yet empty_rate == 0.0.
+        let mut train_scores = Vec::new();
+        let mut train_labels = Vec::new();
+        for i in 0..100 {
+            // Resistant training scores tightly clustered near [0.85, 0.99]
+            train_scores.push(0.85 + 0.0014 * i as f64);
+            train_labels.push(true);
+            // Susceptible training scores tightly clustered near [0.01, 0.15]
+            train_scores.push(0.01 + 0.0014 * i as f64);
+            train_labels.push(false);
+        }
+        let cal = NonEmptyMondrianCalibrator::fit(&train_scores, &train_labels);
+
+        // Verify class-conditional quantiles match exact finite-sample conformal_quantile on nc_r/nc_s.
+        let (q_r_sym, q_s_sym) = cal.thresholds(0.10, 0.10).unwrap();
+        assert_eq!(q_r_sym, conformal_quantile(&cal.nc_r, 0.10));
+        assert_eq!(q_s_sym, conformal_quantile(&cal.nc_s, 0.10));
+        assert!(
+            q_r_sym.unwrap() + q_s_sym.unwrap() < 0.8,
+            "expected tight training quantiles with q_r + q_s < 1 so raw mid-range test scores produce empty sets"
+        );
+
+        // Asymmetric clinical preset (alpha_r=0.05, alpha_s=0.10) raises or preserves q_r while keeping q_s equal.
+        let (q_r_asym, q_s_asym) = cal
+            .thresholds(CONFORMAL_V2_ASYM_ALPHA_R, CONFORMAL_V2_ASYM_ALPHA_S)
+            .unwrap();
+        assert!(q_r_asym.unwrap() >= q_r_sym.unwrap());
+        assert_eq!(q_s_asym, q_s_sym);
+
+        // Extreme shift test batch concentrated in the middle (0.40..0.60) + extremes.
+        let test_scores: Vec<f64> = (0..40)
+            .map(|i| match i % 4 {
+                0 => 0.45,
+                1 => 0.50,
+                2 => 0.55,
+                _ => {
+                    if i % 8 == 3 {
+                        0.95
+                    } else {
+                        0.05
+                    }
+                }
+            })
+            .collect();
+        let test_labels: Vec<bool> = (0..40).map(|i| i % 2 == 0).collect();
+
+        // Confirm raw unguarded sets WOULD have produced empties on this shifted test batch.
+        let raw_empties = test_scores
+            .iter()
+            .filter(|&&s| {
+                let p = cal.platt.transform(s);
+                let rr = q_r_sym.is_none_or(|q| (1.0 - p) <= q + 1e-15);
+                let rs = q_s_sym.is_none_or(|q| p <= q + 1e-15);
+                !rr && !rs
+            })
+            .count();
+        assert!(
+            raw_empties > 0,
+            "expected shifted test scores to trigger raw empty sets"
+        );
+
+        let summ_sym = cal
+            .evaluate(&test_scores, &test_labels, ConformalV2Preset::Symmetric)
+            .unwrap();
+        assert_eq!(summ_sym.empty_rate, 0.0);
+        assert!((summ_sym.singleton_rate + summ_sym.abstain_rate - 1.0).abs() < 1e-12);
+        assert!(summ_sym.abstain_rate >= raw_empties as f64 / test_scores.len() as f64 - 1e-12);
+
+        let summ_asym = cal
+            .evaluate(
+                &test_scores,
+                &test_labels,
+                ConformalV2Preset::AsymmetricClinical,
+            )
+            .unwrap();
+        assert_eq!(summ_asym.empty_rate, 0.0);
+        assert_eq!(summ_asym.alpha_r, 0.05);
+        assert_eq!(summ_asym.alpha_s, 0.10);
+
+        // 5. Zero test-label dependence (bit-for-bit outer-label poisoning proof):
+        // Poisoning outer test labels/scores leaves calibrator state and predicted sets bit-for-bit identical.
+        let mut all_scores = train_scores.clone();
+        all_scores.extend_from_slice(&test_scores);
+        let mut all_labels = train_labels.clone();
+        all_labels.extend_from_slice(&test_labels);
+
+        let mut poisoned_scores = all_scores.clone();
+        let mut poisoned_labels = all_labels.clone();
+        for i in train_scores.len()..all_scores.len() {
+            poisoned_scores[i] = 999.0;
+            poisoned_labels[i] = !poisoned_labels[i];
+        }
+        let cal_poison = NonEmptyMondrianCalibrator::fit(
+            &poisoned_scores[..train_scores.len()],
+            &poisoned_labels[..train_labels.len()],
+        );
+        assert_eq!(cal.state_fingerprint(), cal_poison.state_fingerprint());
+        assert_eq!(
+            cal.thresholds(0.05, 0.10).unwrap(),
+            cal_poison.thresholds(0.05, 0.10).unwrap()
+        );
+        for &s in &test_scores {
+            assert_eq!(
+                cal.predict_set(s, 0.10, 0.10).unwrap(),
+                cal_poison.predict_set(s, 0.10, 0.10).unwrap()
+            );
+            assert_eq!(
+                cal.predict_set(s, 0.05, 0.10).unwrap(),
+                cal_poison.predict_set(s, 0.05, 0.10).unwrap()
+            );
+        }
     }
 }
