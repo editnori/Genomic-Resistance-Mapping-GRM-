@@ -3419,6 +3419,11 @@ enum MicArmArg {
     /// study/lineage grouped inner-OOF exact-row `sigma` and dual-head clamping.
     #[value(name = "oof-auglag-b1")]
     OofAugLagB1,
+    /// Opt-in Wave 12B exact-anchored 3-head ensemble (`AugLag` + `PseudoHuber` +
+    /// `L1`) on Block 1 features with study/lineage grouped inner-OOF exact-row
+    /// `sigma` and dual-head clamping.
+    #[value(name = "oof-auglag-ens-b1")]
+    OofAugLagEnsB1,
 }
 
 impl From<MicArmArg> for grm::learn::micplan::Arm {
@@ -3438,6 +3443,7 @@ impl From<MicArmArg> for grm::learn::micplan::Arm {
             MicArmArg::PlateClampedSigma15Clip => Self::PlateClampedSigma15Clip,
             MicArmArg::CensorAdmetAugLag => Self::CensorAdmetAugLag,
             MicArmArg::OofAugLagB1 => Self::OofAugLagB1,
+            MicArmArg::OofAugLagEnsB1 => Self::OofAugLagEnsB1,
         }
     }
 }

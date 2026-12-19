@@ -87,6 +87,16 @@ pub const TOBIT_RE_MAX_FIXED: usize = 64;
 /// predictive scale `sigma` for Area 4B-v2 `oof-auglag-b1`.
 pub const OOF_INNER_FOLDS: usize = 5;
 
+/// Censored-violation weight in Wave 12B exact-anchored validation selection:
+/// `exact_mae(val_exact) + ENS_CENSORED_VIOLATION_WEIGHT * cens_violation_mae(val_cens)`.
+pub const ENS_CENSORED_VIOLATION_WEIGHT: f64 = 0.25;
+
+/// Minimum bounded weight per head in Wave 12B 3-head ensemble `oof-auglag-ens-b1`.
+pub const ENS_HEAD_WEIGHT_MIN: f64 = 0.15;
+
+/// Maximum bounded weight per head in Wave 12B 3-head ensemble `oof-auglag-ens-b1`.
+pub const ENS_HEAD_WEIGHT_MAX: f64 = 0.60;
+
 /// A model `grm learn --exp-mic` can fit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -113,6 +123,12 @@ pub enum Arm {
     /// inner-OOF exact-row `sigma` calibration + breakpoint-guarded dual-head clamping.
     #[serde(rename = "oof-auglag-b1")]
     OofAugLagB1,
+    /// Opt-in Wave 12B multi-head MIC ensemble (`oof-auglag-ens-b1`): exact-anchored
+    /// `lambda_cens` selection + 3-head censored GBT ensemble (`AugLagCensored` +
+    /// `PseudoHuberCensored` + `L1Censored`) + study/lineage grouped inner-OOF
+    /// exact-row `sigma` calibration + breakpoint-guarded dual-head clamping.
+    #[serde(rename = "oof-auglag-ens-b1")]
+    OofAugLagEnsB1,
 }
 
 impl Arm {
@@ -125,8 +141,9 @@ impl Arm {
     }
 
     /// Whether this arm accepts optional AMRFinderPlus program tables
-    /// (`TobitRe`, `PlateClampedSigma15Clip`, `CensorAdmetAugLag`, and
-    /// `OofAugLagB1` use them when supplied, else fall back to K31 features).
+    /// (`TobitRe`, `PlateClampedSigma15Clip`, `CensorAdmetAugLag`,
+    /// `OofAugLagB1`, and `OofAugLagEnsB1` use them when supplied, else fall
+    /// back to K31 features).
     pub fn accepts_program_tables(self) -> bool {
         self.requires_program_tables()
             || matches!(
@@ -135,6 +152,7 @@ impl Arm {
                     | Arm::PlateClampedSigma15Clip
                     | Arm::CensorAdmetAugLag
                     | Arm::OofAugLagB1
+                    | Arm::OofAugLagEnsB1
             )
     }
 }
@@ -373,6 +391,51 @@ pub struct OofAugLagB1Fold {
     pub screen: CensoredScreenStats,
 }
 
+/// One fold's summary for Wave 12B `oof-auglag-ens-b1`: exact-anchored
+/// `lambda_cens` selection + 3-head censored GBT ensemble (`AugLagCensored` +
+/// `PseudoHuberCensored` + `L1Censored`) + study/lineage grouped inner-OOF
+/// exact-row `sigma` + breakpoint-guarded dual-head clamping (`0` clinical flips).
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct OofAugLagEnsB1Fold {
+    /// Trees kept by each head: `[auglag, pseudo_huber, l1]`.
+    pub head_trees: [usize; 3],
+    /// Total trees across all 3 heads (`head_trees.iter().sum()`).
+    pub trees: usize,
+    /// Exact-anchored inverse-val-loss head weights in `[0.15, 0.60]` summing to 1:
+    /// `[auglag, pseudo_huber, l1]`.
+    pub head_weights: [f64; 3],
+    pub candidates: usize,
+    pub feature_source: String,
+    pub w_exact: f64,
+    pub pseudo_huber_delta: f64,
+    pub l1_eps: f64,
+    pub lambda_cens: f64,
+    /// Minimized exact-anchored validation objective on `val`:
+    /// `val_exact_mae + 0.25 * val_cens_violation` (or `val_cens_violation`
+    /// fallback ONLY when `val` holds 0 exact rows).
+    pub val_exact_anchored_loss: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub val_exact_mae: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub val_cens_violation: Option<f64>,
+    /// Study/lineage grouped inner-OOF exact-row calibrated predictive scale `sigma`.
+    pub oof_sigma: f64,
+    pub oof_exact_rows: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oof_exact_nll: Option<f64>,
+    pub oof_grouping: InnerOofGroupingInfo,
+    pub l_plate: f64,
+    pub u_plate: f64,
+    pub test_nll_latent: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_nll_exact_latent: Option<f64>,
+    /// Number of test isolates where clamped point head disagrees with unclamped
+    /// latent head at the training clinical breakpoint (mathematically 0).
+    pub clinical_disagreements_vs_latent: usize,
+    pub holdout: HoldoutInfo,
+    pub screen: CensoredScreenStats,
+}
+
 /// One fold of a plan as the MIC arms see it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct FoldFit {
@@ -414,6 +477,8 @@ pub struct FoldFit {
     pub censoradmet_auglag: Option<AugLagFold>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oof_auglag_b1: Option<OofAugLagB1Fold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oof_auglag_ens_b1: Option<OofAugLagEnsB1Fold>,
 }
 
 /// The ordered model in one fold.
@@ -492,6 +557,12 @@ pub struct TestedMic {
     /// Area 4B-v2 `oof-auglag-b1` unclamped latent head (for interval NLL & clinical calls).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oof_auglag_b1_latent: Option<f64>,
+    /// Wave 12B `oof-auglag-ens-b1` breakpoint-guarded on-plate point dilution estimate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oof_auglag_ens_b1: Option<f64>,
+    /// Wave 12B `oof-auglag-ens-b1` unclamped latent head (for interval NLL & clinical calls).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oof_auglag_ens_b1_latent: Option<f64>,
 }
 
 /// The arms on one plan. Per-sample vectors are in sample order; None for a
@@ -516,6 +587,7 @@ pub struct PlanFit {
     pub plate_clamped_sigma15_clip_unavailable: Option<String>,
     pub censoradmet_auglag_unavailable: Option<String>,
     pub oof_auglag_b1_unavailable: Option<String>,
+    pub oof_auglag_ens_b1_unavailable: Option<String>,
     /// Genomes with an MIC that the plan tests or trains, and exact ones.
     pub n_mic: usize,
     pub n_exact: usize,
@@ -538,6 +610,8 @@ pub struct PlanFit {
     pub censoradmet_auglag: Vec<Option<f64>>,
     pub oof_auglag_b1: Vec<Option<f64>>,
     pub oof_auglag_b1_latent: Vec<Option<f64>>,
+    pub oof_auglag_ens_b1: Vec<Option<f64>>,
+    pub oof_auglag_ens_b1_latent: Vec<Option<f64>>,
 }
 
 impl PlanFit {
@@ -568,6 +642,8 @@ impl PlanFit {
                     censoradmet_auglag: self.censoradmet_auglag[i],
                     oof_auglag_b1: self.oof_auglag_b1[i],
                     oof_auglag_b1_latent: self.oof_auglag_b1_latent[i],
+                    oof_auglag_ens_b1: self.oof_auglag_ens_b1[i],
+                    oof_auglag_ens_b1_latent: self.oof_auglag_ens_b1_latent[i],
                 })
             })
             .collect()
@@ -630,6 +706,7 @@ pub fn refused(why: String, arms: &[Arm], mic: &[Option<Mic>], roles: &[Role]) -
         plate_clamped_sigma15_clip_unavailable: None,
         censoradmet_auglag_unavailable: None,
         oof_auglag_b1_unavailable: None,
+        oof_auglag_ens_b1_unavailable: None,
         n_mic: (0..n).filter(used).count(),
         n_exact: (0..n)
             .filter(used)
@@ -654,6 +731,8 @@ pub fn refused(why: String, arms: &[Arm], mic: &[Option<Mic>], roles: &[Role]) -
         censoradmet_auglag: vec![None; n],
         oof_auglag_b1: vec![None; n],
         oof_auglag_b1_latent: vec![None; n],
+        oof_auglag_ens_b1: vec![None; n],
+        oof_auglag_ens_b1_latent: vec![None; n],
     }
 }
 
@@ -1141,6 +1220,284 @@ pub fn calibrate_auglag_inner_oof_sigma(
     Ok((sigma, oof_exact_rows, oof_exact_nll, oof_pred, oof_grouping))
 }
 
+/// Exact-anchored validation loss for Wave 12B `oof-auglag-ens-b1`:
+/// `exact_mae(val_exact) + 0.25 * censored_violation_mae(val_censored)`,
+/// falling back to `censored_violation_mae(val_censored)` ONLY when `mask`
+/// contains 0 exact rows.
+///
+/// Returns `(score, val_exact_mae, val_cens_violation)`. Reads ONLY indices
+/// inside `mask` (outer-label poisoning invariant).
+pub fn exact_anchored_val_loss(
+    pred: &[f64],
+    value: &[f64],
+    censor: &[Censor],
+    mask: &Bits,
+) -> (f64, Option<f64>, Option<f64>) {
+    assert_eq!(pred.len(), value.len());
+    assert_eq!(pred.len(), censor.len());
+    let (mut exact_sum, mut exact_n) = (0.0, 0usize);
+    let (mut cens_sum, mut cens_n) = (0.0, 0usize);
+    for i in mask.iter_ones() {
+        match censor[i] {
+            Censor::Exact => {
+                exact_sum += (pred[i] - value[i]).abs();
+                exact_n += 1;
+            }
+            Censor::AtMost => {
+                cens_sum += (pred[i] - value[i]).max(0.0);
+                cens_n += 1;
+            }
+            Censor::Above => {
+                cens_sum += ((value[i] + 1.0) - pred[i]).max(0.0);
+                cens_n += 1;
+            }
+        }
+    }
+    let val_exact_mae = (exact_n > 0).then(|| exact_sum / exact_n as f64);
+    let val_cens_violation = (cens_n > 0).then(|| cens_sum / cens_n as f64);
+    let score = match (val_exact_mae, val_cens_violation) {
+        (Some(ex), Some(ce)) => ex + ENS_CENSORED_VIOLATION_WEIGHT * ce,
+        (Some(ex), None) => ex,
+        (None, Some(ce)) => ce,
+        (None, None) => f64::INFINITY,
+    };
+    (score, val_exact_mae, val_cens_violation)
+}
+
+/// Computes bounded inverse-validation-loss head weights in
+/// `[ENS_HEAD_WEIGHT_MIN, ENS_HEAD_WEIGHT_MAX]` (`[0.15, 0.60]`) summing to `1.0`
+/// via exact Euclidean projection onto the capped simplex.
+///
+/// Falls back deterministically to equal weights `[1/3, 1/3, 1/3]` if any head
+/// loss is non-finite or negative.
+pub fn bounded_inverse_loss_weights(losses: [f64; 3]) -> [f64; 3] {
+    const EPS: f64 = 1e-3;
+    if !losses.iter().all(|v| v.is_finite() && *v >= 0.0) {
+        return [1.0 / 3.0; 3];
+    }
+    let raw = [
+        1.0 / (losses[0] + EPS),
+        1.0 / (losses[1] + EPS),
+        1.0 / (losses[2] + EPS),
+    ];
+    let sum: f64 = raw.iter().sum();
+    if !sum.is_finite() || sum <= 0.0 {
+        return [1.0 / 3.0; 3];
+    }
+    let mut w = [raw[0] / sum, raw[1] / sum, raw[2] / sum];
+    let mut lo = -1.0_f64;
+    let mut hi = 1.0_f64;
+    for _ in 0..64 {
+        let mid = 0.5 * (lo + hi);
+        let s: f64 = w
+            .iter()
+            .map(|&wk| (wk + mid).clamp(ENS_HEAD_WEIGHT_MIN, ENS_HEAD_WEIGHT_MAX))
+            .sum();
+        if s < 1.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let tau = 0.5 * (lo + hi);
+    for wk in &mut w {
+        *wk = (*wk + tau).clamp(ENS_HEAD_WEIGHT_MIN, ENS_HEAD_WEIGHT_MAX);
+    }
+    w
+}
+
+struct ThreeHeadEnsembleFit {
+    pred: Vec<f64>,
+    head_weights: [f64; 3],
+    head_trees: [usize; 3],
+    val_score: f64,
+    val_exact_mae: Option<f64>,
+    val_cens_violation: Option<f64>,
+}
+
+/// Fits the 3-head Wave 12B censored GBT ensemble (`AugLagCensored` +
+/// `PseudoHuberCensored` + `L1Censored`) strictly on `fit_m` with `val` early
+/// stopping, computes bounded inverse-val-loss weights strictly on `val`, and
+/// returns the combined latent log2 MIC predictions and validation diagnostics.
+#[allow(clippy::too_many_arguments)]
+fn fit_three_head_ensemble(
+    cx: &BitMatrix,
+    value: &[f64],
+    censor: &[Censor],
+    fit_m: &Bits,
+    val: &Bits,
+    feats: &[u32],
+    params: &GbtParams,
+    lambda_cens: f64,
+) -> ThreeHeadEnsembleFit {
+    let p_al = *params;
+    let p_ph = GbtParams {
+        seed: params.seed.wrapping_add(10_007),
+        ..*params
+    };
+    let p_l1 = GbtParams {
+        seed: params.seed.wrapping_add(20_011),
+        ..*params
+    };
+    let m_al = gbt::fit(
+        cx,
+        &Objective::AugLagCensored {
+            value,
+            censor,
+            w_exact: gbt::AUGLAG_W_EXACT,
+            lambda_cens,
+        },
+        fit_m,
+        val,
+        feats,
+        &p_al,
+    );
+    let m_ph = gbt::fit(
+        cx,
+        &Objective::PseudoHuberCensored {
+            value,
+            censor,
+            delta: gbt::PSEUDO_HUBER_DELTA,
+            lambda_cens,
+        },
+        fit_m,
+        val,
+        feats,
+        &p_ph,
+    );
+    let m_l1 = gbt::fit(
+        cx,
+        &Objective::L1Censored {
+            value,
+            censor,
+            eps: gbt::L1_CENSORED_EPS,
+            lambda_cens,
+        },
+        fit_m,
+        val,
+        feats,
+        &p_l1,
+    );
+    let pred_al = m_al.margin(cx);
+    let pred_ph = m_ph.margin(cx);
+    let pred_l1 = m_l1.margin(cx);
+
+    let l_al = exact_anchored_val_loss(&pred_al, value, censor, val).0;
+    let l_ph = exact_anchored_val_loss(&pred_ph, value, censor, val).0;
+    let l_l1 = exact_anchored_val_loss(&pred_l1, value, censor, val).0;
+    let head_weights = bounded_inverse_loss_weights([l_al, l_ph, l_l1]);
+
+    let pred: Vec<f64> = (0..cx.cols)
+        .map(|i| {
+            head_weights[0] * pred_al[i]
+                + head_weights[1] * pred_ph[i]
+                + head_weights[2] * pred_l1[i]
+        })
+        .collect();
+    let (val_score, val_exact_mae, val_cens_violation) =
+        exact_anchored_val_loss(&pred, value, censor, val);
+    ThreeHeadEnsembleFit {
+        pred,
+        head_weights,
+        head_trees: [m_al.trees.len(), m_ph.trees.len(), m_l1.trees.len()],
+        val_score,
+        val_exact_mae,
+        val_cens_violation,
+    }
+}
+
+/// Calibrates the Logistic predictive scale `sigma` for the Wave 12B 3-head
+/// ensemble (`oof-auglag-ens-b1`) strictly via study/lineage grouped inner-OOF
+/// exact-row interval NLL inside `train` (exact parity with the outer 3-head
+/// ensemble; NEVER in-sample, NEVER touching outer test labels/MICs).
+///
+/// Returns `(sigma, oof_exact_rows, oof_exact_nll, oof_pred, oof_grouping)`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn calibrate_auglag_ens_inner_oof_sigma(
+    raw_x: &BitMatrix,
+    y: &Bits,
+    value: &[f64],
+    censor: &[Censor],
+    train: &Bits,
+    min_support: u32,
+    cfg: &EvalConfig,
+    grouping: Option<&HoldoutGrouping<'_>>,
+    params: &GbtParams,
+    lambda_cens: f64,
+    seed: u64,
+) -> Result<(f64, usize, f64, Vec<f64>, InnerOofGroupingInfo), String> {
+    let (inner_folds, oof_grouping) =
+        resolve_inner_oof_folds(train, y, grouping, OOF_INNER_FOLDS, seed)?;
+    let min_comp = (2 * min_support as usize).max(2);
+    let mut oof_pred = vec![f64::NAN; raw_x.cols];
+    for (j, inner_val) in inner_folds.iter().enumerate() {
+        let inner_tr_all = train.and_not(inner_val);
+        if inner_tr_all.count() < 2 {
+            let b0 = gbt::auglag_censored_base(
+                value,
+                censor,
+                gbt::AUGLAG_W_EXACT,
+                lambda_cens,
+                &inner_tr_all,
+            );
+            let b1 = gbt::pseudo_huber_censored_base(
+                value,
+                censor,
+                gbt::PSEUDO_HUBER_DELTA,
+                lambda_cens,
+                &inner_tr_all,
+            );
+            let b2 = gbt::l1_censored_base(
+                value,
+                censor,
+                gbt::L1_CENSORED_EPS,
+                lambda_cens,
+                &inner_tr_all,
+            );
+            let base = (b0 + b1 + b2) / 3.0;
+            for i in inner_val.iter_ones() {
+                oof_pred[i] = base;
+            }
+            continue;
+        }
+        let split_seed = seed.wrapping_add((j as u64 + 1).wrapping_mul(1009));
+        let (inner_fit, inner_es, _) =
+            mic_grouped_holdout(&inner_tr_all, y, grouping, 0.15, split_seed)?;
+        let cx_j = training_candidates(raw_x, &inner_fit, min_support).0;
+        let (feats_j, _) = screen_mic_censored(
+            &cx_j,
+            value,
+            censor,
+            &inner_fit,
+            cfg.screened_features,
+            min_comp,
+        );
+        let inner_params = GbtParams {
+            seed: params
+                .seed
+                .wrapping_add(500_009)
+                .wrapping_add((j as u64 + 1).wrapping_mul(997)),
+            ..*params
+        };
+        let ens_j = fit_three_head_ensemble(
+            &cx_j,
+            value,
+            censor,
+            &inner_fit,
+            &inner_es,
+            &feats_j,
+            &inner_params,
+            lambda_cens,
+        );
+        for i in inner_val.iter_ones() {
+            oof_pred[i] = ens_j.pred[i];
+        }
+    }
+    let (sigma, oof_exact_rows, oof_exact_nll) =
+        gbt::calibrate_exact_row_sigma(&oof_pred, value, censor, train);
+    Ok((sigma, oof_exact_rows, oof_exact_nll, oof_pred, oof_grouping))
+}
+
 fn mean_interval_nll(
     pred: &[f64],
     value: &[f64],
@@ -1201,6 +1558,7 @@ struct GroupedWant {
     plate_clamped_sigma15_clip: bool,
     censoradmet_auglag: bool,
     oof_auglag_b1: bool,
+    oof_auglag_ens_b1: bool,
 }
 
 impl GroupedWant {
@@ -1217,6 +1575,7 @@ impl GroupedWant {
             || self.plate_clamped_sigma15_clip
             || self.censoradmet_auglag
             || self.oof_auglag_b1
+            || self.oof_auglag_ens_b1
     }
 }
 
@@ -1366,7 +1725,10 @@ impl FoldCtx<'_> {
                     out.censoradmet_auglag_unavailable = Some(msg.clone());
                 }
                 if want.oof_auglag_b1 {
-                    out.oof_auglag_b1_unavailable = Some(msg);
+                    out.oof_auglag_b1_unavailable = Some(msg.clone());
+                }
+                if want.oof_auglag_ens_b1 {
+                    out.oof_auglag_ens_b1_unavailable = Some(msg);
                 }
                 return;
             }
@@ -1374,8 +1736,10 @@ impl FoldCtx<'_> {
         let min_comp = (2 * self.min_support as usize).max(2);
         let tobit_re_uses_amr = want.tobit_re && self.program_x.is_some();
         let tobit_re_uses_k31 = want.tobit_re && self.program_x.is_none();
-        let wave9a_or_v2 =
-            want.plate_clamped_sigma15_clip || want.censoradmet_auglag || want.oof_auglag_b1;
+        let wave9a_or_v2 = want.plate_clamped_sigma15_clip
+            || want.censoradmet_auglag
+            || want.oof_auglag_b1
+            || want.oof_auglag_ens_b1;
         let wave9a_uses_amr = wave9a_or_v2 && self.program_x.is_some();
         let wave9a_uses_k31 = wave9a_or_v2 && self.program_x.is_none();
         // Split BEFORE screening: candidates and feature screening read strictly `fit_m`.
@@ -2241,8 +2605,8 @@ impl FoldCtx<'_> {
                                             test_nll_latent,
                                             test_nll_exact_latent,
                                             clinical_disagreements_vs_latent: disagreements,
-                                            holdout: holdout_info,
-                                            screen: src_screen_stats,
+                                            holdout: holdout_info.clone(),
+                                            screen: src_screen_stats.clone(),
                                         });
                                     }
                                 }
@@ -2258,6 +2622,133 @@ impl FoldCtx<'_> {
                                 "fold {f}'s oof-auglag-b1 fits produced no finite validation error"
                             ));
                         }
+                    }
+                }
+            }
+            if want.oof_auglag_ens_b1 {
+                let mut best_ens: Option<(f64, ThreeHeadEnsembleFit)> = None;
+                for &lambda_cens in &gbt::AUGLAG_LAMBDAS {
+                    let ens = fit_three_head_ensemble(
+                        src_cx,
+                        self.value,
+                        self.censor,
+                        &fit_m,
+                        &val,
+                        src_feats,
+                        p,
+                        lambda_cens,
+                    );
+                    if ens.val_score.is_finite()
+                        && best_ens.as_ref().is_none_or(|b| ens.val_score < b.1.val_score)
+                    {
+                        best_ens = Some((lambda_cens, ens));
+                    }
+                }
+                match best_ens {
+                    Some((lambda_cens, ens)) => {
+                        let raw_x = self.program_x.unwrap_or(self.x);
+                        let feature_source = if self.program_x.is_some() {
+                            "block1_program"
+                        } else {
+                            "k31_fallback"
+                        };
+                        let oof_seed = self
+                            .cfg
+                            .seed
+                            .wrapping_add(f as u64)
+                            .wrapping_add(70_003);
+                        match calibrate_auglag_ens_inner_oof_sigma(
+                            raw_x,
+                            self.y,
+                            self.value,
+                            self.censor,
+                            train,
+                            self.min_support,
+                            self.cfg,
+                            self.grouping,
+                            p,
+                            lambda_cens,
+                            oof_seed,
+                        ) {
+                            Ok((oof_sigma, oof_exact_rows, oof_exact_nll, _, oof_grouping)) => {
+                                let bounds = gbt::compute_guarded_plate_bounds(
+                                    self.value,
+                                    self.censor,
+                                    train,
+                                    fold.breakpoint.map(|b| b.r_above),
+                                );
+                                let test_nll_latent = mean_interval_nll(
+                                    &ens.pred,
+                                    self.value,
+                                    self.censor,
+                                    test,
+                                    oof_sigma,
+                                );
+                                let test_nll_exact_latent = mean_exact_interval_nll(
+                                    &ens.pred,
+                                    self.value,
+                                    self.censor,
+                                    test,
+                                    oof_sigma,
+                                );
+                                if !test_nll_latent.is_finite() || !oof_sigma.is_finite() {
+                                    out.oof_auglag_ens_b1_unavailable = Some(format!(
+                                        "fold {f}'s oof-auglag-ens-b1 fit produced a non-finite sigma or test interval NLL"
+                                    ));
+                                } else {
+                                    let mut disagreements = 0usize;
+                                    for i in test.iter_ones() {
+                                        let dh = bounds.dual_head_predict(ens.pred[i], oof_sigma);
+                                        if let Some(bp) = fold.breakpoint
+                                            && dh.clinical_resistant(bp.r_above)
+                                                != dh.clamped_clinical_resistant(bp.r_above)
+                                        {
+                                            disagreements += 1;
+                                        }
+                                        out.oof_auglag_ens_b1_latent[i] = Some(dh.mu_latent);
+                                        out.oof_auglag_ens_b1[i] = Some(dh.mu_point_clamped);
+                                    }
+                                    let trees: usize = ens.head_trees.iter().sum();
+                                    fold.oof_auglag_ens_b1 = Some(OofAugLagEnsB1Fold {
+                                        head_trees: ens.head_trees,
+                                        trees,
+                                        head_weights: ens.head_weights,
+                                        candidates: src_cx.rows,
+                                        feature_source: feature_source.to_string(),
+                                        w_exact: gbt::AUGLAG_W_EXACT,
+                                        pseudo_huber_delta: gbt::PSEUDO_HUBER_DELTA,
+                                        l1_eps: gbt::L1_CENSORED_EPS,
+                                        lambda_cens,
+                                        val_exact_anchored_loss: ens.val_score,
+                                        val_exact_mae: ens.val_exact_mae,
+                                        val_cens_violation: ens.val_cens_violation,
+                                        oof_sigma,
+                                        oof_exact_rows,
+                                        oof_exact_nll: oof_exact_nll
+                                            .is_finite()
+                                            .then_some(oof_exact_nll),
+                                        oof_grouping,
+                                        l_plate: bounds.l_plate,
+                                        u_plate: bounds.u_plate,
+                                        test_nll_latent,
+                                        test_nll_exact_latent,
+                                        clinical_disagreements_vs_latent: disagreements,
+                                        holdout: holdout_info,
+                                        screen: src_screen_stats,
+                                    });
+                                }
+                            }
+                            Err(why) => {
+                                out.oof_auglag_ens_b1_unavailable = Some(format!(
+                                    "fold {f}'s oof-auglag-ens-b1 inner-OOF calibration failed: {why}"
+                                ));
+                            }
+                        }
+                    }
+                    None => {
+                        out.oof_auglag_ens_b1_unavailable = Some(format!(
+                            "fold {f}'s oof-auglag-ens-b1 fits produced no finite validation error"
+                        ));
                     }
                 }
             }
@@ -2404,6 +2895,7 @@ pub fn fit_plan_with_options(
         plate_clamped_sigma15_clip_unavailable: None,
         censoradmet_auglag_unavailable: None,
         oof_auglag_b1_unavailable: None,
+        oof_auglag_ens_b1_unavailable: None,
         n_mic,
         n_exact,
         folds: Vec::new(),
@@ -2425,6 +2917,8 @@ pub fn fit_plan_with_options(
         censoradmet_auglag: vec![None; n],
         oof_auglag_b1: vec![None; n],
         oof_auglag_b1_latent: vec![None; n],
+        oof_auglag_ens_b1: vec![None; n],
+        oof_auglag_ens_b1_latent: vec![None; n],
     };
     if n_mic < MIN_MIC || n_exact < MIN_EXACT {
         out.unavailable = Some(format!(
@@ -2560,6 +3054,7 @@ pub fn fit_plan_with_options(
                     &mut out.censoradmet_auglag_unavailable,
                 ),
                 (Arm::OofAugLagB1, &mut out.oof_auglag_b1_unavailable),
+                (Arm::OofAugLagEnsB1, &mut out.oof_auglag_ens_b1_unavailable),
             ] {
                 if arms.contains(&arm) {
                     slot.get_or_insert_with(|| why.clone());
@@ -2621,6 +3116,8 @@ pub fn fit_plan_with_options(
                 && out.censoradmet_auglag_unavailable.is_none(),
             oof_auglag_b1: arms.contains(&Arm::OofAugLagB1)
                 && out.oof_auglag_b1_unavailable.is_none(),
+            oof_auglag_ens_b1: arms.contains(&Arm::OofAugLagEnsB1)
+                && out.oof_auglag_ens_b1_unavailable.is_none(),
         };
         if want.any() {
             ctx.fit_grouped_arms(&train, &test, f, &gbt_params, want, &mut fold, &mut out);
@@ -2682,6 +3179,11 @@ pub fn fit_plan_with_options(
             &mut out.oof_auglag_b1_unavailable,
             &mut out.oof_auglag_b1,
         ),
+        (
+            Arm::OofAugLagEnsB1,
+            &mut out.oof_auglag_ens_b1_unavailable,
+            &mut out.oof_auglag_ens_b1,
+        ),
     ] {
         if arms.contains(&arm)
             && slot.is_none()
@@ -2724,6 +3226,21 @@ pub fn fit_plan_with_options(
     }
     if out.oof_auglag_b1_unavailable.is_some() {
         out.oof_auglag_b1_latent.iter_mut().for_each(|p| *p = None);
+    }
+    if arms.contains(&Arm::OofAugLagEnsB1)
+        && out.oof_auglag_ens_b1_unavailable.is_none()
+        && tested
+            .iter()
+            .any(|&i| !out.oof_auglag_ens_b1_latent[i].is_some_and(f64::is_finite))
+    {
+        out.oof_auglag_ens_b1_unavailable =
+            Some("a latent prediction is not a finite number".into());
+        out.oof_auglag_ens_b1.iter_mut().for_each(|p| *p = None);
+    }
+    if out.oof_auglag_ens_b1_unavailable.is_some() {
+        out.oof_auglag_ens_b1_latent
+            .iter_mut()
+            .for_each(|p| *p = None);
     }
     if tested.is_empty() {
         out.unavailable = Some("the plan tests no genome with an MIC".into());
@@ -5813,5 +6330,318 @@ mod tests {
         assert_eq!(f_study.oof_exact_rows, f_study_p.oof_exact_rows);
         assert_eq!(f_study.oof_exact_nll, f_study_p.oof_exact_nll);
         assert_eq!(f_study.oof_grouping, f_study_p.oof_grouping);
+    }
+
+    #[test]
+    fn oof_auglag_ens_b1_exact_anchored_selection_heavy_censoring_poison_invariance_and_b1_parity()
+    {
+        // (1) Unit check on `exact_anchored_val_loss` under heavy censoring (80% censored, 20% exact)
+        // plus fallback to censored violation ONLY when `val` has 0 exact rows.
+        {
+            let value = [
+                1.0, 2.0, // 2 exact rows
+                -2.0, -2.0, -2.0, -2.0, 3.0, 3.0, 3.0, 3.0, // 8 censored rows
+            ];
+            let censor = [
+                Censor::Exact,
+                Censor::Exact,
+                Censor::AtMost,
+                Censor::AtMost,
+                Censor::AtMost,
+                Censor::AtMost,
+                Censor::Above,
+                Censor::Above,
+                Censor::Above,
+                Censor::Above,
+            ];
+            let mask = Bits::ones(10);
+            // Candidate A: exact MAE = 0.1, censored violation MAE = 0.8 -> anchored = 0.1 + 0.25*0.8 = 0.30.
+            // (Pooled censored_mae would be (0.2 + 6.4)/10 = 0.66.)
+            let pred_exact_good = [1.1, 1.9, -1.2, -1.2, -1.2, -1.2, 3.2, 3.2, 3.2, 3.2];
+            // Candidate B: exact MAE = 1.0, censored violation MAE = 0.0 -> anchored = 1.0 + 0.0 = 1.00.
+            // (Pooled censored_mae would be (2.0 + 0.0)/10 = 0.20, drowning out exact rows!)
+            let pred_cens_good = [2.0, 3.0, -2.5, -2.5, -2.5, -2.5, 4.5, 4.5, 4.5, 4.5];
+            let (s_a, ex_a, ce_a) = exact_anchored_val_loss(&pred_exact_good, &value, &censor, &mask);
+            let (s_b, ex_b, ce_b) = exact_anchored_val_loss(&pred_cens_good, &value, &censor, &mask);
+            assert!((ex_a.unwrap() - 0.1).abs() < 1e-12);
+            assert!((ce_a.unwrap() - 0.8).abs() < 1e-12);
+            assert!((s_a - 0.3).abs() < 1e-12);
+            assert!((ex_b.unwrap() - 1.0).abs() < 1e-12);
+            assert!((ce_b.unwrap() - 0.0).abs() < 1e-12);
+            assert!((s_b - 1.0).abs() < 1e-12);
+            assert!(
+                s_a < s_b,
+                "exact-anchored selection must prefer exact accuracy ({s_a}) over drowned-out exact rows ({s_b})"
+            );
+
+            // Censored-only mask (0 exact rows) gracefully falls back to censored_violation_mae.
+            let cens_only = Bits::from_indices(10, 2..10);
+            let (s_co, ex_co, ce_co) =
+                exact_anchored_val_loss(&pred_exact_good, &value, &censor, &cens_only);
+            assert_eq!(ex_co, None);
+            assert!((ce_co.unwrap() - 0.8).abs() < 1e-12);
+            assert!((s_co - 0.8).abs() < 1e-12);
+
+            // Bounded inverse-val-loss weights stay strictly in [0.15, 0.60] and sum to 1.0.
+            for losses in [
+                [1.0, 1.0, 1.0],
+                [0.01, 1.5, 2.0],
+                [0.2, 0.2, 50.0],
+                [0.0, 0.5, 1.0],
+            ] {
+                let w = bounded_inverse_loss_weights(losses);
+                assert!((w.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+                for &wk in &w {
+                    assert!(
+                        (ENS_HEAD_WEIGHT_MIN - 1e-12..=ENS_HEAD_WEIGHT_MAX + 1e-12).contains(&wk),
+                        "weight {wk} out of bounds for losses {losses:?}"
+                    );
+                }
+            }
+        }
+
+        // (2) End-to-end heavily censored synthetic cohort (200 isolates across 5 studies and
+        // 20 lineages, 65% censored, 35% exact -> 70 exact rows >= MIN_EXACT=50, heavy-tailed
+        // noise on exact rows).
+        let n = 200usize;
+        let mut rng = ChaCha8Rng::seed_from_u64(20261220);
+        let studies: Vec<u32> = (0..n).map(|i| (i / 40) as u32).collect();
+        let lineages: Vec<u32> = (0..n).map(|i| (i / 10) as u32).collect();
+        let roles: Vec<Role> = (0..n)
+            .map(|i| {
+                if studies[i] == 0 {
+                    Role::Test(0)
+                } else {
+                    Role::Train
+                }
+            })
+            .collect();
+
+        let mut rows: Vec<Vec<bool>> = Vec::with_capacity(14);
+        rows.push((0..n).map(|_| rng.random_bool(0.45)).collect());
+        rows.push((0..n).map(|_| rng.random_bool(0.35)).collect());
+        for _ in 0..12 {
+            rows.push((0..n).map(|_| rng.random_bool(0.30)).collect());
+        }
+        let mut x = BitMatrix::with_cols(n);
+        for r in &rows {
+            x.push_row(Bits::from_indices(n, (0..n).filter(|&i| r[i])).words());
+        }
+
+        let mut mics = Vec::with_capacity(n);
+        let mut y_idx = Vec::new();
+        for (i, (&r0, &r1)) in rows[0].iter().zip(&rows[1]).enumerate().take(n) {
+            let sig = -2 + 3 * i32::from(r0) + 2 * i32::from(r1);
+            let heavy = if i % 23 == 0 { 4 } else { rng.random_range(-1..=1) };
+            let raw = sig + heavy;
+            // ~35% exact (i % 20 < 7), ~65% left/right censored.
+            let (log2, censor) = if i % 20 < 7 {
+                (raw, Censor::Exact)
+            } else if raw <= 0 {
+                (0, Censor::AtMost)
+            } else {
+                (2, Censor::Above)
+            };
+            let res = step(Mic { log2, censor }) > 1;
+            mics.push(Some(Mic { log2, censor }));
+            if res {
+                y_idx.push(i);
+            }
+        }
+        let y = Bits::from_indices(n, y_idx);
+        let cfg = EvalConfig {
+            seed: 42,
+            gbt: GbtParams {
+                rounds: 60,
+                max_depth: 3,
+                min_child_weight: 1.0,
+                colsample: 0.8,
+                patience: 20,
+                ..Default::default()
+            },
+            screened_features: 14,
+            ..Default::default()
+        };
+        let study_grouping = HoldoutGrouping {
+            primary: &studies,
+            primary_unit: "study",
+            primary_note: None,
+            lineages: Some(&lineages),
+            duplicates: &[],
+        };
+
+        // Determinism + finiteness + diagnostics.
+        let fit_ens_1 = fit_plan_with_options(
+            &x,
+            &y,
+            &mics,
+            &roles,
+            1,
+            3,
+            &cfg,
+            &[Arm::OofAugLagEnsB1],
+            Some(&study_grouping),
+            Some(&x),
+            None,
+        );
+        let fit_ens_2 = fit_plan_with_options(
+            &x,
+            &y,
+            &mics,
+            &roles,
+            1,
+            3,
+            &cfg,
+            &[Arm::OofAugLagEnsB1],
+            Some(&study_grouping),
+            Some(&x),
+            None,
+        );
+        assert_eq!(fit_ens_1.oof_auglag_ens_b1_unavailable, None);
+        assert_eq!(fit_ens_1.oof_auglag_ens_b1, fit_ens_2.oof_auglag_ens_b1);
+        assert_eq!(
+            fit_ens_1.oof_auglag_ens_b1_latent,
+            fit_ens_2.oof_auglag_ens_b1_latent
+        );
+        let f_ens = fit_ens_1.folds[0]
+            .oof_auglag_ens_b1
+            .as_ref()
+            .expect("oof_auglag_ens_b1 fold present");
+        assert_eq!(f_ens, fit_ens_2.folds[0].oof_auglag_ens_b1.as_ref().unwrap());
+        assert_eq!(f_ens.feature_source, "block1_program");
+        assert!(gbt::AUGLAG_LAMBDAS.contains(&f_ens.lambda_cens));
+        assert_eq!(f_ens.trees, f_ens.head_trees.iter().sum::<usize>());
+        assert!((f_ens.head_weights.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+        for &w in &f_ens.head_weights {
+            assert!((ENS_HEAD_WEIGHT_MIN - 1e-12..=ENS_HEAD_WEIGHT_MAX + 1e-12).contains(&w));
+        }
+        assert!((gbt::OOF_SIGMA_MIN..=gbt::OOF_SIGMA_MAX).contains(&f_ens.oof_sigma));
+        assert_eq!(f_ens.oof_grouping.unit, "study");
+        assert_eq!(f_ens.clinical_disagreements_vs_latent, 0);
+        assert!(f_ens.val_exact_anchored_loss.is_finite());
+        assert!(f_ens.test_nll_latent.is_finite());
+        if let (Some(ex), Some(ce)) = (f_ens.val_exact_mae, f_ens.val_cens_violation) {
+            assert!(
+                (f_ens.val_exact_anchored_loss - (ex + ENS_CENSORED_VIOLATION_WEIGHT * ce)).abs()
+                    < 1e-12
+            );
+        }
+        let bp = fit_ens_1.folds[0].breakpoint.unwrap();
+        for (i, &role) in roles.iter().enumerate() {
+            if role == Role::Test(0) {
+                let lat = fit_ens_1.oof_auglag_ens_b1_latent[i].unwrap();
+                let clp = fit_ens_1.oof_auglag_ens_b1[i].unwrap();
+                assert!(lat.is_finite() && clp.is_finite());
+                assert!(clp >= f_ens.l_plate && clp <= f_ens.u_plate);
+                assert_eq!(lat > bp.r_above as f64 + 0.5, clp > bp.r_above as f64 + 0.5);
+            }
+        }
+
+        // (3) Outer-label poisoning invariance (`max_abs_diff == 0.0` bit-for-bit).
+        let mut mics_poison = mics.clone();
+        let mut y_poison_idx = Vec::new();
+        for i in 0..n {
+            if roles[i] == Role::Test(0) {
+                mics_poison[i] = Some(Mic {
+                    log2: 999,
+                    censor: Censor::Above,
+                });
+                if !y.contains(i) {
+                    y_poison_idx.push(i);
+                }
+            } else if y.contains(i) {
+                y_poison_idx.push(i);
+            }
+        }
+        let y_poison = Bits::from_indices(n, y_poison_idx);
+        let fit_ens_poison = fit_plan_with_options(
+            &x,
+            &y_poison,
+            &mics_poison,
+            &roles,
+            1,
+            3,
+            &cfg,
+            &[Arm::OofAugLagEnsB1],
+            Some(&study_grouping),
+            Some(&x),
+            None,
+        );
+        assert_eq!(fit_ens_poison.oof_auglag_ens_b1_unavailable, None);
+        let mut max_abs_diff = 0.0_f64;
+        for (i, &role) in roles.iter().enumerate() {
+            if role == Role::Test(0) {
+                let a_c = fit_ens_1.oof_auglag_ens_b1[i].unwrap();
+                let b_c = fit_ens_poison.oof_auglag_ens_b1[i].unwrap();
+                let a_l = fit_ens_1.oof_auglag_ens_b1_latent[i].unwrap();
+                let b_l = fit_ens_poison.oof_auglag_ens_b1_latent[i].unwrap();
+                assert_eq!(a_c.to_bits(), b_c.to_bits());
+                assert_eq!(a_l.to_bits(), b_l.to_bits());
+                max_abs_diff = max_abs_diff.max((a_c - b_c).abs()).max((a_l - b_l).abs());
+            }
+        }
+        assert_eq!(max_abs_diff, 0.0);
+        let f_ens_p = fit_ens_poison.folds[0]
+            .oof_auglag_ens_b1
+            .as_ref()
+            .unwrap();
+        assert_eq!(f_ens.lambda_cens, f_ens_p.lambda_cens);
+        assert_eq!(f_ens.head_trees, f_ens_p.head_trees);
+        assert_eq!(f_ens.head_weights, f_ens_p.head_weights);
+        assert_eq!(f_ens.oof_sigma.to_bits(), f_ens_p.oof_sigma.to_bits());
+        assert_eq!(f_ens.l_plate.to_bits(), f_ens_p.l_plate.to_bits());
+        assert_eq!(f_ens.u_plate.to_bits(), f_ens_p.u_plate.to_bits());
+        assert_eq!(f_ens.oof_exact_rows, f_ens_p.oof_exact_rows);
+        assert_eq!(f_ens.oof_exact_nll, f_ens_p.oof_exact_nll);
+        assert_eq!(f_ens.oof_grouping, f_ens_p.oof_grouping);
+
+        // (4) Backward compatibility of `oof-auglag-b1` & zero schema leakage when omitted.
+        let fit_b1_alone = fit_plan_with_options(
+            &x,
+            &y,
+            &mics,
+            &roles,
+            1,
+            3,
+            &cfg,
+            &[Arm::OofAugLagB1],
+            Some(&study_grouping),
+            Some(&x),
+            None,
+        );
+        let fit_both = fit_plan_with_options(
+            &x,
+            &y,
+            &mics,
+            &roles,
+            1,
+            3,
+            &cfg,
+            &[Arm::OofAugLagB1, Arm::OofAugLagEnsB1],
+            Some(&study_grouping),
+            Some(&x),
+            None,
+        );
+        assert_eq!(fit_b1_alone.oof_auglag_b1, fit_both.oof_auglag_b1);
+        assert_eq!(
+            fit_b1_alone.oof_auglag_b1_latent,
+            fit_both.oof_auglag_b1_latent
+        );
+        assert_eq!(
+            fit_b1_alone.folds[0].oof_auglag_b1,
+            fit_both.folds[0].oof_auglag_b1
+        );
+        assert_eq!(fit_ens_1.oof_auglag_ens_b1, fit_both.oof_auglag_ens_b1);
+        assert_eq!(
+            fit_ens_1.oof_auglag_ens_b1_latent,
+            fit_both.oof_auglag_ens_b1_latent
+        );
+
+        let b1_fold_json = serde_json::to_string(&fit_b1_alone.folds).unwrap();
+        let b1_tested_json = serde_json::to_string(&fit_b1_alone.tested(&mics, &y)).unwrap();
+        for key in ["oof_auglag_ens_b1", "oof_auglag_ens_b1_latent"] {
+            assert!(!b1_fold_json.contains(key), "b1 fold JSON leaked {key}");
+            assert!(!b1_tested_json.contains(key), "b1 tested JSON leaked {key}");
+        }
     }
 }
