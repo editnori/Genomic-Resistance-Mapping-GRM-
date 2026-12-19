@@ -2206,6 +2206,96 @@ def _nearest_grid_value(target: float, grid: Sequence[float]) -> float:
     return float(min(grid, key=lambda g: (abs(math.log(g) - log_t), -float(g))))
 
 
+def _balanced_accuracy_at_cutoff(
+    probs: np.ndarray,
+    y_sub: np.ndarray,
+    *,
+    cutoff: float = CUTOFF,
+) -> float | None:
+    yb = np.asarray(y_sub, dtype=bool)
+    pos = int(np.sum(yb))
+    neg = int(yb.shape[0] - pos)
+    if pos == 0 or neg == 0:
+        return None
+    pred = np.asarray(probs, dtype=np.float64) >= float(cutoff)
+    recall = float(np.sum(pred & yb)) / float(pos)
+    spec = float(np.sum((~pred) & (~yb))) / float(neg)
+    return 0.5 * (recall + spec)
+
+
+def inner_cv_balanced_accuracy_1se_guard(
+    base_oof_probs: np.ndarray,
+    aug_oof_probs: np.ndarray,
+    y_train: np.ndarray,
+    inner_folds_local: np.ndarray,
+    *,
+    cutoff: float = CUTOFF,
+    se_mult: float = 1.0,
+) -> dict[str, Any]:
+    """Lineage-clustered inner-CV `1-SE` balanced-accuracy gate for optional blocks.
+
+    Admits the augmented block set strictly when its mean per-inner-fold BA
+    improvement over the base block set clears `se_mult * SE` across >= 2
+    polymorphic lineage-clustered inner folds AND pooled inner BA strictly
+    improves. Operates strictly on training OOF predictions (zero outer reads).
+    """
+    _need(
+        _is_strict_num(se_mult) and se_mult >= 0.0 and math.isfinite(se_mult),
+        "se_mult must be finite and >= 0",
+    )
+    yb = np.asarray(y_train, dtype=bool)
+    folds = np.asarray(inner_folds_local, dtype=np.int64)
+    p_base = np.asarray(base_oof_probs, dtype=np.float64)
+    p_aug = np.asarray(aug_oof_probs, dtype=np.float64)
+    _need(
+        yb.ndim == 1
+        and folds.shape == yb.shape
+        and p_base.shape == yb.shape
+        and p_aug.shape == yb.shape,
+        "1-SE guard input shape mismatch",
+    )
+
+    pooled_base = _balanced_accuracy_at_cutoff(p_base, yb, cutoff=cutoff)
+    pooled_aug = _balanced_accuracy_at_cutoff(p_aug, yb, cutoff=cutoff)
+    pooled_base_f = 0.5 if pooled_base is None else float(pooled_base)
+    pooled_aug_f = 0.5 if pooled_aug is None else float(pooled_aug)
+
+    fold_diffs: list[float] = []
+    for f_id in sorted(int(f) for f in np.unique(folds) if int(f) >= 0):
+        mask = folds == f_id
+        b_ba = _balanced_accuracy_at_cutoff(p_base[mask], yb[mask], cutoff=cutoff)
+        a_ba = _balanced_accuracy_at_cutoff(p_aug[mask], yb[mask], cutoff=cutoff)
+        if b_ba is not None and a_ba is not None:
+            fold_diffs.append(float(a_ba - b_ba))
+
+    k_valid = len(fold_diffs)
+    if k_valid >= 2:
+        diffs_arr = np.asarray(fold_diffs, dtype=np.float64)
+        mean_diff = float(np.mean(diffs_arr))
+        sd_diff = float(np.std(diffs_arr, ddof=1))
+        se_diff: float | None = float(sd_diff / math.sqrt(float(k_valid)))
+        admitted = bool(
+            (mean_diff > float(se_mult) * se_diff + 1e-12)
+            and (pooled_aug_f > pooled_base_f + 1e-12)
+        )
+    else:
+        mean_diff = float(fold_diffs[0]) if k_valid == 1 else 0.0
+        se_diff = None
+        admitted = False
+
+    return {
+        "guard_applied": True,
+        "admitted": admitted,
+        "se_mult": float(se_mult),
+        "base_inner_ba": pooled_base_f,
+        "aug_inner_ba": pooled_aug_f,
+        "pooled_delta_ba": float(pooled_aug_f - pooled_base_f),
+        "mean_fold_delta_ba": mean_diff,
+        "se_fold_delta_ba": se_diff,
+        "valid_inner_folds": int(k_valid),
+    }
+
+
 def evaluate_block_l2_fold(
     block_arms: Sequence[ArmSpec],
     y: np.ndarray,
@@ -2217,6 +2307,8 @@ def evaluate_block_l2_fold(
     *,
     search: str = "auto",
     max_sweeps: int = 3,
+    guarded_from_index: int | None = None,
+    guard_se_mult: float = 1.0,
 ) -> tuple[dict[str, Any], np.ndarray, dict[str, Any]]:
     """Run strict zero-leakage inner-CV multi-block L2 tuning and outer-train refit.
 
@@ -2224,6 +2316,12 @@ def evaluate_block_l2_fold(
     (for block-lambda selection) and refitted strictly on the outer training fold.
     Outer test rows never inform feature extraction, scaling, block-lambda search,
     or model weights.
+
+    When `guarded_from_index` is set (`1 <= k < len(block_arms)`), blocks `k..`
+    (e.g., Block 2 CMH k-mers) are admitted ONLY if their lineage-clustered inner-CV
+    balanced accuracy strictly clears the base block set `0..k-1` (e.g.,
+    `block0_kg_plus_b1`) by `> guard_se_mult * SE`. Otherwise the model falls back
+    cleanly to the base block set alone with zero contamination from rejected blocks.
     """
     n_blocks = len(block_arms)
     _need(n_blocks >= 1, "evaluate_block_l2_fold requires at least one block arm")
@@ -2231,6 +2329,15 @@ def evaluate_block_l2_fold(
     _need(_is_strict_int(max_sweeps) and max_sweeps >= 1, "max_sweeps must be >= 1")
     lam_grid = tuple(float(x) for x in lambda_grid)
     _need(len(lam_grid) > 0 and all(x > 0.0 and math.isfinite(x) for x in lam_grid), "invalid lambda_grid")
+    if guarded_from_index is not None:
+        _need(
+            _is_strict_int(guarded_from_index) and 1 <= guarded_from_index <= n_blocks,
+            "guarded_from_index must be in [1, len(block_arms)]",
+        )
+        _need(
+            _is_strict_num(guard_se_mult) and guard_se_mult >= 0.0 and math.isfinite(guard_se_mult),
+            "guard_se_mult must be finite and >= 0",
+        )
 
     train_mask = fo["train"]
     test_mask = fo["test"]
@@ -2241,31 +2348,21 @@ def evaluate_block_l2_fold(
 
     # Fit every block encoder strictly inside each inner training fold once, caching per-block Grams.
     inner_cache: list[dict[str, Any]] = []
-    block_width_sums = [0] * n_blocks
     for j in range(inner_k):
         in_tr = np.flatnonzero(train_mask & (inner != j))
         in_va = np.flatnonzero(train_mask & (inner == j))
+        if in_tr.shape[0] == 0 or in_va.shape[0] == 0:
+            continue
         y_in_tr = y[in_tr]
+        n_pos_j = int(np.sum(y_in_tr))
+        single_class = (n_pos_j == 0) or (n_pos_j == int(in_tr.shape[0]))
         tr_blocks: list[np.ndarray] = []
         va_blocks: list[np.ndarray] = []
-        for b_idx, arm in enumerate(block_arms):
+        for arm in block_arms:
             X_b_tr, X_b_va, _ = arm.fit_transform_pair(in_tr, in_va, y_in_tr)
             tr_blocks.append(X_b_tr)
             va_blocks.append(X_b_va)
-            block_width_sums[b_idx] += int(X_b_tr.shape[1])
         total_p = sum(b.shape[1] for b in tr_blocks)
-        nonempty_tr = [b for b in tr_blocks if b.shape[1] > 0]
-        nonempty_va = [b for b in va_blocks if b.shape[1] > 0]
-        X_in_tr_cat = (
-            np.ascontiguousarray(np.concatenate(nonempty_tr, axis=1), dtype=np.float64)
-            if nonempty_tr
-            else np.zeros((in_tr.shape[0], 0), dtype=np.float64)
-        )
-        X_in_va_cat = (
-            np.ascontiguousarray(np.concatenate(nonempty_va, axis=1), dtype=np.float64)
-            if nonempty_va
-            else np.zeros((in_va.shape[0], 0), dtype=np.float64)
-        )
         use_grams = total_p > in_tr.shape[0]
         b_grams: list[np.ndarray | None] | None = (
             [(b @ b.T if b.shape[1] > 0 else None) for b in tr_blocks] if use_grams else None
@@ -2273,139 +2370,250 @@ def evaluate_block_l2_fold(
         inner_cache.append({
             "tr_blocks": tr_blocks,
             "va_blocks": va_blocks,
-            "X_tr_cat": X_in_tr_cat,
-            "X_va_cat": X_in_va_cat,
             "block_grams": b_grams,
             "y_in_tr": y_in_tr,
             "va_local": np.array([local_pos[int(g_i)] for g_i in in_va], dtype=np.int64),
-            "prev_rate": float(np.sum(y_in_tr)) / float(in_tr.shape[0]),
+            "prev_rate": float(n_pos_j) / float(in_tr.shape[0]),
+            "single_class": single_class,
         })
 
-    eval_memo: dict[tuple[float, ...], tuple[tuple[float, float, tuple[float, ...]], bool]] = {}
-
-    def _score_candidate(lams: tuple[float, ...]) -> tuple[tuple[float, float, tuple[float, ...]], bool]:
-        if lams in eval_memo:
-            return eval_memo[lams]
-        pooled_preds = np.full(tr_idx.shape[0], np.nan, dtype=np.float64)
-        all_conv = True
+    def _optimize_block_subset(
+        sub_n: int,
+        extra_anchors: Sequence[tuple[float, ...]] = (),
+    ) -> tuple[tuple[float, ...], np.ndarray, int, int, int]:
+        sub_cache: list[dict[str, Any]] = []
+        sub_width_sums = [0] * sub_n
         for entry in inner_cache:
-            fit_j = fit_block_l2_logistic(
-                entry["tr_blocks"],
-                entry["y_in_tr"],
-                lams,
-                tol=tol,
-                max_iter=max_iter,
-                block_grams=entry["block_grams"],
-                X_concat=entry["X_tr_cat"],
+            tr_b = entry["tr_blocks"][:sub_n]
+            va_b = entry["va_blocks"][:sub_n]
+            for bi in range(sub_n):
+                sub_width_sums[bi] += int(tr_b[bi].shape[1])
+            ne_tr = [b for b in tr_b if b.shape[1] > 0]
+            ne_va = [b for b in va_b if b.shape[1] > 0]
+            n_tr_j = int(entry["y_in_tr"].shape[0])
+            n_va_j = int(entry["va_local"].shape[0])
+            X_tr_c = (
+                np.ascontiguousarray(np.concatenate(ne_tr, axis=1), dtype=np.float64)
+                if ne_tr
+                else np.zeros((n_tr_j, 0), dtype=np.float64)
             )
-            if not fit_j["converged"]:
-                all_conv = False
-            if fit_j["null_fit"]:
-                preds = np.full(entry["va_local"].shape[0], entry["prev_rate"], dtype=np.float64)
+            X_va_c = (
+                np.ascontiguousarray(np.concatenate(ne_va, axis=1), dtype=np.float64)
+                if ne_va
+                else np.zeros((n_va_j, 0), dtype=np.float64)
+            )
+            sub_p = int(X_tr_c.shape[1])
+            if sub_p > n_tr_j:
+                if entry["block_grams"] is not None:
+                    b_grams = entry["block_grams"][:sub_n]
+                else:
+                    b_grams = [(b @ b.T if b.shape[1] > 0 else None) for b in tr_b]
             else:
-                preds = predict_l2_logistic(entry["X_va_cat"], fit_j["coef"], fit_j["intercept"])
-            pooled_preds[entry["va_local"]] = preds
-        loss = round(inner_balanced_log_loss(pooled_preds, y[tr_idx]), 12)
-        reg_sum = round(sum(math.log(x) for x in lams), 12)
-        key = (loss, -reg_sum, tuple(-round(x, 12) for x in lams))
-        res = (key, all_conv)
-        eval_memo[lams] = res
-        return res
+                b_grams = None
+            sub_cache.append({
+                "tr_blocks": tr_b,
+                "va_blocks": va_b,
+                "X_tr_cat": X_tr_c,
+                "X_va_cat": X_va_c,
+                "block_grams": b_grams,
+                "y_in_tr": entry["y_in_tr"],
+                "va_local": entry["va_local"],
+                "prev_rate": entry["prev_rate"],
+                "single_class": entry["single_class"],
+            })
 
-    mode = ("grid" if n_blocks <= 2 else "coordinate") if search == "auto" else search
+        eval_memo: dict[tuple[float, ...], tuple[tuple[float, float, tuple[float, ...]], bool]] = {}
 
-    if mode == "grid":
-        # Cartesian product over lambda_grid^n_blocks.
-        candidates: list[tuple[float, ...]] = [()]
-        for _ in range(n_blocks):
-            candidates = [prefix + (lam,) for prefix in candidates for lam in lam_grid]
-        for cand in candidates:
-            _score_candidate(cand)
-    else:
-        lam_hi = max(lam_grid)
-        # Anchor 1: isotropic diagonal (contains flat hybrid exactly).
-        for lam in lam_grid:
-            _score_candidate((lam,) * n_blocks)
+        def _predict_oof(lams: tuple[float, ...]) -> tuple[np.ndarray, bool]:
+            pooled_preds = np.full(tr_idx.shape[0], float(np.mean(y[tr_idx])), dtype=np.float64)
+            all_conv = True
+            for entry in sub_cache:
+                if entry["single_class"]:
+                    pooled_preds[entry["va_local"]] = entry["prev_rate"]
+                    continue
+                fit_j = fit_block_l2_logistic(
+                    entry["tr_blocks"],
+                    entry["y_in_tr"],
+                    lams,
+                    tol=tol,
+                    max_iter=max_iter,
+                    block_grams=entry["block_grams"],
+                    X_concat=entry["X_tr_cat"],
+                )
+                if not fit_j["converged"]:
+                    all_conv = False
+                if fit_j["null_fit"]:
+                    preds = np.full(entry["va_local"].shape[0], entry["prev_rate"], dtype=np.float64)
+                else:
+                    preds = predict_l2_logistic(entry["X_va_cat"], fit_j["coef"], fit_j["intercept"])
+                pooled_preds[entry["va_local"]] = preds
+            return pooled_preds, all_conv
 
-        # Anchor 2: dimension-scaled diagonal equalizing per-block trace prior.
-        mean_widths = [max(w / float(max(inner_k, 1)), 1.0) for w in block_width_sums]
-        min_w = min(mean_widths)
-        for lam in lam_grid:
-            scaled = tuple(_nearest_grid_value(lam * (w / min_w), lam_grid) for w in mean_widths)
-            _score_candidate(scaled)
+        def _score_candidate(lams: tuple[float, ...]) -> tuple[tuple[float, float, tuple[float, ...]], bool]:
+            if lams in eval_memo:
+                return eval_memo[lams]
+            pooled_preds, all_conv = _predict_oof(lams)
+            loss = round(inner_balanced_log_loss(pooled_preds, y[tr_idx]), 12)
+            reg_sum = round(sum(math.log(x) for x in lams), 12)
+            key = (loss, -reg_sum, tuple(-round(x, 12) for x in lams))
+            res = (key, all_conv)
+            eval_memo[lams] = res
+            return res
 
-        # Anchor 3: single-block-dominant anchors (each block active while others shrunk at lam_hi).
-        best_single: list[float] = []
-        for b_idx in range(n_blocks):
-            best_b_key = None
-            best_b_lam = lam_hi
-            best_b_conv = False
-            for lam in lam_grid:
-                cand_list = [lam_hi] * n_blocks
-                cand_list[b_idx] = lam
-                cand_t = tuple(cand_list)
-                key, conv = _score_candidate(cand_t)
-                if conv and (not best_b_conv or best_b_key is None or key < best_b_key):
-                    best_b_key = key
-                    best_b_lam = lam
-                    best_b_conv = True
-                elif not best_b_conv and (best_b_key is None or key < best_b_key):
-                    best_b_key = key
-                    best_b_lam = lam
-            best_single.append(best_b_lam)
+        mode = ("grid" if sub_n <= 2 else "coordinate") if search == "auto" else search
 
-        # Anchor 4: combined standalone-optimal anchor.
-        _score_candidate(tuple(best_single))
-
-        # Pick best converged anchor (or best overall if none converged) to initialize cyclic sweeps.
-        conv_items = [(k, lams) for lams, (k, c) in eval_memo.items() if c]
-        if conv_items:
-            cur_key, cur_lams = min(conv_items, key=lambda item: item[0])
-            cur_conv = True
+        if mode == "grid":
+            # Cartesian product over lambda_grid^sub_n.
+            candidates: list[tuple[float, ...]] = [()]
+            for _ in range(sub_n):
+                candidates = [prefix + (lam,) for prefix in candidates for lam in lam_grid]
+            for cand in candidates:
+                _score_candidate(cand)
         else:
-            cur_key, cur_lams = min(((k, lams) for lams, (k, _) in eval_memo.items()), key=lambda item: item[0])
-            cur_conv = False
+            lam_hi = max(lam_grid)
+            # Optional caller-seeded anchors (e.g. exact base-subset optimum + Block 2 slice).
+            for anc in extra_anchors:
+                _score_candidate(anc)
 
-        cur_list = list(cur_lams)
-        for _ in range(max_sweeps):
-            changed = False
-            for b_idx in range(n_blocks):
-                best_g_key = cur_key
-                best_g_lam = cur_list[b_idx]
-                best_g_conv = cur_conv
+            # Anchor 1: isotropic diagonal (contains flat hybrid exactly).
+            for lam in lam_grid:
+                _score_candidate((lam,) * sub_n)
+
+            # Anchor 2: dimension-scaled diagonal equalizing per-block trace prior.
+            mean_widths = [max(w / float(max(len(sub_cache), 1)), 1.0) for w in sub_width_sums]
+            min_w = min(mean_widths)
+            for lam in lam_grid:
+                scaled = tuple(_nearest_grid_value(lam * (w / min_w), lam_grid) for w in mean_widths)
+                _score_candidate(scaled)
+
+            # Anchor 3: single-block-dominant anchors (each block active while others shrunk at lam_hi).
+            best_single: list[float] = []
+            for b_idx in range(sub_n):
+                best_b_key = None
+                best_b_lam = lam_hi
+                best_b_conv = False
                 for lam in lam_grid:
-                    trial_list = list(cur_list)
-                    trial_list[b_idx] = lam
-                    trial_t = tuple(trial_list)
-                    t_key, t_conv = _score_candidate(trial_t)
-                    if t_conv and (not best_g_conv or t_key < best_g_key):
-                        best_g_key = t_key
-                        best_g_lam = lam
-                        best_g_conv = True
-                    elif not best_g_conv and not t_conv and t_key < best_g_key:
-                        best_g_key = t_key
-                        best_g_lam = lam
-                if best_g_lam != cur_list[b_idx] or (best_g_conv and not cur_conv):
-                    cur_list[b_idx] = best_g_lam
-                    cur_key = best_g_key
-                    cur_conv = best_g_conv
-                    changed = True
-            if not changed:
-                break
+                    cand_list = [lam_hi] * sub_n
+                    cand_list[b_idx] = lam
+                    cand_t = tuple(cand_list)
+                    key, conv = _score_candidate(cand_t)
+                    if conv and (not best_b_conv or best_b_key is None or key < best_b_key):
+                        best_b_key = key
+                        best_b_lam = lam
+                        best_b_conv = True
+                    elif not best_b_conv and (best_b_key is None or key < best_b_key):
+                        best_b_key = key
+                        best_b_lam = lam
+                best_single.append(best_b_lam)
 
-    conv_all = [(k, lams) for lams, (k, c) in eval_memo.items() if c]
-    inner_failed_points = int(sum(1 for _, c in eval_memo.values() if not c))
-    inner_all_failed = int(len(conv_all) == 0)
-    if conv_all:
-        _, picked_lambdas = min(conv_all, key=lambda item: item[0])
+            # Anchor 4: combined standalone-optimal anchor.
+            _score_candidate(tuple(best_single))
+
+            # Pick best converged anchor (or best overall if none converged) to initialize cyclic sweeps.
+            conv_items = [(k, lams) for lams, (k, c) in eval_memo.items() if c]
+            if conv_items:
+                cur_key, cur_lams = min(conv_items, key=lambda item: item[0])
+                cur_conv = True
+            else:
+                cur_key, cur_lams = min(((k, lams) for lams, (k, _) in eval_memo.items()), key=lambda item: item[0])
+                cur_conv = False
+
+            cur_list = list(cur_lams)
+            for _ in range(max_sweeps):
+                changed = False
+                for b_idx in range(sub_n):
+                    best_g_key = cur_key
+                    best_g_lam = cur_list[b_idx]
+                    best_g_conv = cur_conv
+                    for lam in lam_grid:
+                        trial_list = list(cur_list)
+                        trial_list[b_idx] = lam
+                        trial_t = tuple(trial_list)
+                        t_key, t_conv = _score_candidate(trial_t)
+                        if t_conv and (not best_g_conv or t_key < best_g_key):
+                            best_g_key = t_key
+                            best_g_lam = lam
+                            best_g_conv = True
+                        elif not best_g_conv and not t_conv and t_key < best_g_key:
+                            best_g_key = t_key
+                            best_g_lam = lam
+                    if best_g_lam != cur_list[b_idx] or (best_g_conv and not cur_conv):
+                        cur_list[b_idx] = best_g_lam
+                        cur_key = best_g_key
+                        cur_conv = best_g_conv
+                        changed = True
+                if not changed:
+                    break
+
+        conv_all = [(k, lams) for lams, (k, c) in eval_memo.items() if c]
+        n_failed_pts = int(sum(1 for _, c in eval_memo.values() if not c))
+        all_failed_flag = int(len(conv_all) == 0)
+        if conv_all:
+            _, best_lams = min(conv_all, key=lambda item: item[0])
+        else:
+            _, best_lams = min(((k, lams) for lams, (k, _) in eval_memo.items()), key=lambda item: item[0])
+        best_oof, _ = _predict_oof(best_lams)
+        return best_lams, best_oof, int(len(eval_memo)), n_failed_pts, all_failed_flag
+
+    use_guard = (guarded_from_index is not None) and (guarded_from_index < n_blocks)
+    if use_guard:
+        assert guarded_from_index is not None
+        base_n = int(guarded_from_index)
+        base_lams, base_oof, base_evals, base_failed_pts, base_all_failed = _optimize_block_subset(base_n)
+        lam_hi = max(lam_grid)
+        tail_len = n_blocks - base_n
+        seeded_anchors: list[tuple[float, ...]] = [base_lams + (lam_hi,) * tail_len]
+        for lam in lam_grid:
+            seeded_anchors.append(base_lams + (lam,) * tail_len)
+        if tail_len > 1:
+            for off in range(tail_len):
+                for lam in lam_grid:
+                    tail = [lam_hi] * tail_len
+                    tail[off] = lam
+                    seeded_anchors.append(base_lams + tuple(tail))
+        aug_lams, aug_oof, aug_evals, aug_failed_pts, aug_all_failed = _optimize_block_subset(
+            n_blocks, extra_anchors=seeded_anchors
+        )
+        guard_info = inner_cv_balanced_accuracy_1se_guard(
+            base_oof,
+            aug_oof,
+            y[tr_idx],
+            inner[tr_idx],
+            se_mult=guard_se_mult,
+        )
+        evaluated_candidates = base_evals + aug_evals
+        inner_failed_points = base_failed_pts + aug_failed_pts
+        if guard_info["admitted"]:
+            active_indices = tuple(range(n_blocks))
+            picked_lambdas = aug_lams
+            inner_all_failed = aug_all_failed
+        else:
+            active_indices = tuple(range(base_n))
+            picked_lambdas = base_lams
+            inner_all_failed = base_all_failed
     else:
-        _, picked_lambdas = min(((k, lams) for lams, (k, _) in eval_memo.items()), key=lambda item: item[0])
+        picked_lambdas, _, evaluated_candidates, inner_failed_points, inner_all_failed = _optimize_block_subset(
+            n_blocks
+        )
+        active_indices = tuple(range(n_blocks))
+        guard_info = {
+            "guard_applied": False,
+            "admitted": True,
+            "se_mult": float(guard_se_mult),
+            "base_inner_ba": None,
+            "aug_inner_ba": None,
+            "pooled_delta_ba": None,
+            "mean_fold_delta_ba": None,
+            "se_fold_delta_ba": None,
+            "valid_inner_folds": int(len(inner_cache)),
+        }
 
-    # Outer-fold refit strictly on outer training rows, then predict outer test rows.
+    # Outer-fold refit strictly on outer training rows using ONLY active (admitted) blocks.
+    active_arms = [block_arms[idx] for idx in active_indices]
     outer_tr_blocks: list[np.ndarray] = []
     outer_te_blocks: list[np.ndarray] = []
     fitted_encoders: dict[str, Any] = {}
-    for arm in block_arms:
+    for arm in active_arms:
         X_tr_b, X_te_b, enc_b = arm.fit_transform_pair(tr_idx, te_idx, y[tr_idx])
         outer_tr_blocks.append(X_tr_b)
         outer_te_blocks.append(X_te_b)
@@ -2434,7 +2642,10 @@ def evaluate_block_l2_fold(
         "n_features": int(sum(b.shape[1] for b in outer_tr_blocks)),
         "picked_lambdas": [float(x) for x in picked_lambdas],
         "block_widths": [int(b.shape[1]) for b in outer_tr_blocks],
-        "evaluated_candidates": int(len(eval_memo)),
+        "active_block_names": [arm.name for arm in active_arms],
+        "guard_applied": int(guard_info["guard_applied"]),
+        "guard_admitted": int(guard_info["admitted"]),
+        "evaluated_candidates": int(evaluated_candidates),
         "converged": int(refit["converged"]),
         "null_fit": int(refit["null_fit"]),
         "constant": constant,
@@ -2445,7 +2656,10 @@ def evaluate_block_l2_fold(
     fit_state = {
         "fold": int(fo["fold"]),
         "picked_lambdas": tuple(picked_lambdas),
+        "active_block_indices": active_indices,
+        "active_block_names": tuple(arm.name for arm in active_arms),
         "block_widths": tuple(int(b.shape[1]) for b in outer_tr_blocks),
+        "guard": guard_info,
         "encoders": fitted_encoders,
         "coef": refit["coef"].copy(),
         "intercept": float(refit["intercept"]),

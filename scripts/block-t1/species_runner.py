@@ -538,6 +538,8 @@ def _eval_one_dataset_worker(payload: Dict[str, Any]) -> Dict[str, Any]:
     rev14_ds: Dict[str, Dict[str, float]] = payload["rev14_ds"]
     vivli_priors: Dict[str, Dict[str, Dict[str, float]]] = payload["vivli_priors"]
     scan_threads = int(payload.get("scan_threads", 1))
+    include_legacy_blocks34 = bool(payload.get("include_legacy_blocks34", False))
+    block2_guard_1se = bool(payload.get("block2_guard_1se", True))
 
     tr_gids = [g for g, _ in tr_samples]
     y_tr = np.array([lbl for _, lbl in tr_samples], dtype=bool)
@@ -585,14 +587,53 @@ def _eval_one_dataset_worker(payload: Dict[str, Any]) -> Dict[str, Any]:
         X_k31_all=X_k31_all,
         strata_all=strata_all,
         kmer_budget=4000,
+        include_block0=True,
+        include_legacy_blocks34=include_legacy_blocks34,
     )
-    fit_full = feat.fit_and_score_area4b_binary(block_specs, y_all, tr_idx, te_idx, tr_groups, inner_k=5)
+    fit_full = feat.fit_and_score_area4b_binary(
+        block_specs,
+        y_all,
+        tr_idx,
+        te_idx,
+        tr_groups,
+        inner_k=5,
+        block2_guard_1se=block2_guard_1se,
+    )
 
-    # Ablation arms (Block 1 alone, Block 1+2)
-    fit_b1 = feat.fit_and_score_area4b_binary(block_specs[:1], y_all, tr_idx, te_idx, tr_groups, inner_k=5)
+    # Ablation arms: explicit `block0_kg_plus_b1`, standalone Block 1, and unguarded Block 1+2.
+    b0_b1_specs = [s for s in block_specs if s[0] in ("block0_known_gene_v2", "block1_amr_v2")]
+    if fit_full.block_names == tuple(n for n, _ in b0_b1_specs):
+        fit_b0_b1 = fit_full
+    else:
+        fit_b0_b1 = feat.fit_and_score_area4b_binary(
+            b0_b1_specs, y_all, tr_idx, te_idx, tr_groups, inner_k=5, block2_guard_1se=False
+        )
+    b1_only_specs = feat.build_area4b_block_specs(
+        all_amr,
+        species,
+        drug_slug,
+        include_block0=False,
+        include_legacy_blocks34=False,
+    )
+    fit_b1 = feat.fit_and_score_area4b_binary(
+        b1_only_specs, y_all, tr_idx, te_idx, tr_groups, inner_k=5, block2_guard_1se=False
+    )
+    b12_specs = feat.build_area4b_block_specs(
+        all_amr,
+        species,
+        drug_slug,
+        X_k15_all=X_k15_all,
+        X_k31_all=X_k31_all,
+        strata_all=strata_all,
+        kmer_budget=4000,
+        include_block0=False,
+        include_legacy_blocks34=False,
+    )
     fit_b12 = (
-        feat.fit_and_score_area4b_binary(block_specs[:2], y_all, tr_idx, te_idx, tr_groups, inner_k=5)
-        if len(block_specs) >= 2
+        feat.fit_and_score_area4b_binary(
+            b12_specs, y_all, tr_idx, te_idx, tr_groups, inner_k=5, block2_guard_1se=False
+        )
+        if len(b12_specs) >= 2
         else fit_b1
     )
 
@@ -619,6 +660,7 @@ def _eval_one_dataset_worker(payload: Dict[str, Any]) -> Dict[str, Any]:
             "n_s": int((~ym).sum()),
             "area4b_full_050": agg.binary_metrics(ym, fit_full.test_probs_raw[mask], threshold=0.50),
             "area4b_platt_050": agg.binary_metrics(ym, fit_full.test_probs_platt[mask], threshold=0.50),
+            "area4b_block0_kg_plus_b1_050": agg.binary_metrics(ym, fit_b0_b1.test_probs_raw[mask], threshold=0.50),
             "area4b_block1_050": agg.binary_metrics(ym, fit_b1.test_probs_raw[mask], threshold=0.50),
             "area4b_block12_050": agg.binary_metrics(ym, fit_b12.test_probs_raw[mask], threshold=0.50),
             "known_gene_v1": agg.binary_metrics(ym, kg_v1[mask], threshold=0.50),
@@ -655,11 +697,13 @@ def _eval_one_dataset_worker(payload: Dict[str, Any]) -> Dict[str, Any]:
         "n_t1_first_look_clean": int(np.sum(clean_mask & first_look_mask)),
         "n_t1_second_look_20261112_clean": int(np.sum(clean_mask & second_look_mask)),
         "block_names": list(fit_full.block_names),
+        "candidate_block_names": list(fit_full.candidate_block_names),
         "block_widths": list(fit_full.block_widths),
         "picked_lambdas": [
             int(round(x)) if abs(x - round(x)) < 1e-12 else round(float(x), 6)
             for x in fit_full.picked_lambdas
         ],
+        "block2_1se_guard": fit_full.guard_info,
         "state_fingerprints": fit_full.state_fingerprints,
         "dedup_clean": _eval_subset(clean_mask),
         "full_unfiltered": _eval_subset(np.ones(len(te_gids), dtype=bool)),
@@ -972,6 +1016,8 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             "amr_slice": ds_amr_slice,
             "rev14_ds": rev14_preds_by_ds.get(ds_id, {}),
             "vivli_priors": vivli_priors,
+            "include_legacy_blocks34": bool(getattr(args, "include_legacy_blocks34", False)),
+            "block2_guard_1se": not bool(getattr(args, "disable_block2_1se_guard", False)),
         })
 
     ds_workers = max(1, min(int(args.ds_workers), len(ds_payloads)))
@@ -1201,9 +1247,56 @@ _HGVS_PROM_RE = re.compile(r"^[cn]\.(-?\d+)([ACGT])>([ACGT])$")
 _TB_WHO_COUNTED = {"Assoc w R", "Assoc w R - Interim"}
 _TB_DRUG_SUBCLASSES: Dict[str, Tuple[str, ...]] = {
     "rifampicin": ("RIFAMPIN", "RIFAMPICIN", "RIFABUTIN"),
+    "rifampin": ("RIFAMPIN", "RIFAMPICIN", "RIFABUTIN"),
+    "rifabutin": ("RIFABUTIN",),
     "levofloxacin": ("LEVOFLOXACIN", "OFLOXACIN", "CIPROFLOXACIN", "QUINOLONE"),
     "moxifloxacin": ("MOXIFLOXACIN", "OFLOXACIN", "CIPROFLOXACIN", "QUINOLONE"),
+    "ofloxacin": ("OFLOXACIN", "QUINOLONE"),
+    "ciprofloxacin": ("CIPROFLOXACIN", "QUINOLONE"),
+    "pyrazinamide": ("PYRAZINAMIDE", "NICOTINAMIDE"),
+    "nicotinamide": ("NICOTINAMIDE", "PYRAZINAMIDE"),
     "ethionamide": ("ETHIONAMIDE", "PROTHIONAMIDE"),
+    "prothionamide": ("PROTHIONAMIDE", "ETHIONAMIDE"),
+    "linezolid": ("LINEZOLID",),
+    "isoniazid": ("ISONIAZID",),
+    "ethambutol": ("ETHAMBUTOL",),
+    "amikacin": ("AMIKACIN",),
+    "kanamycin": ("KANAMYCIN",),
+    "streptomycin": ("STREPTOMYCIN",),
+    "capreomycin": ("CAPREOMYCIN",),
+    "bedaquiline": ("BEDAQUILINE",),
+    "clofazimine": ("CLOFAZIMINE",),
+    "delamanid": ("DELAMANID",),
+    "pretomanid": ("PRETOMANID",),
+    "cycloserine": ("CYCLOSERINE",),
+    "para_aminosalicylic_acid": ("PARA_AMINOSALICYLIC_ACID",),
+}
+_TB_DRUG_CLASSES: Dict[str, str] = {
+    "rifampicin": "RIFAMYCIN",
+    "rifampin": "RIFAMYCIN",
+    "rifabutin": "RIFAMYCIN",
+    "levofloxacin": "QUINOLONE",
+    "moxifloxacin": "QUINOLONE",
+    "ofloxacin": "QUINOLONE",
+    "ciprofloxacin": "QUINOLONE",
+    "fluoroquinolones": "QUINOLONE",
+    "linezolid": "OXAZOLIDINONE",
+    "amikacin": "AMINOGLYCOSIDE",
+    "kanamycin": "AMINOGLYCOSIDE",
+    "streptomycin": "AMINOGLYCOSIDE",
+    "capreomycin": "CAPREOMYCIN",
+    "pyrazinamide": "PYRAZINAMIDE",
+    "nicotinamide": "PYRAZINAMIDE",
+    "isoniazid": "ISONIAZID",
+    "ethambutol": "ETHAMBUTOL",
+    "ethionamide": "ETHIONAMIDE",
+    "prothionamide": "ETHIONAMIDE",
+    "bedaquiline": "BEDAQUILINE",
+    "clofazimine": "CLOFAZIMINE",
+    "delamanid": "DELAMANID",
+    "pretomanid": "PRETOMANID",
+    "cycloserine": "CYCLOSERINE",
+    "para_aminosalicylic_acid": "PARA_AMINOSALICYLIC_ACID",
 }
 
 
@@ -1220,7 +1313,7 @@ def tbprofiler_json_to_amr_tsv(json_path: Path, out_tsv: Path) -> None:
         return
 
     rows_out: List[str] = [header]
-    seen: Set[Tuple[str, str, str, str]] = set()
+    seen: Set[Tuple[str, str, str, str, str]] = set()
     for is_dr, key in ((True, "dr_variants"), (False, "other_variants")):
         for v in doc.get(key, []):
             if str(v.get("filter", "pass")).lower() != "pass":
@@ -1267,18 +1360,24 @@ def tbprofiler_json_to_amr_tsv(json_path: Path, out_tsv: Path) -> None:
                 sym = f"{gene}_{clean_chg}"
 
             subclasses: List[str] = []
+            classes: List[str] = []
             if is_dr:
                 for d_ent in v.get("drugs", []):
                     if d_ent.get("type") != "drug_resistance":
                         continue
                     if d_ent.get("confidence") in _TB_WHO_COUNTED:
                         dlow = str(d_ent.get("drug") or "").strip().lower()
-                        for sc in _TB_DRUG_SUBCLASSES.get(dlow, (cur.slug(dlow).upper(),)):
+                        dslug = cur.slug(dlow)
+                        sc_list = _TB_DRUG_SUBCLASSES.get(dlow) or _TB_DRUG_SUBCLASSES.get(dslug) or (dslug.upper(),)
+                        for sc in sc_list:
                             if sc and sc not in subclasses:
                                 subclasses.append(sc)
+                        cls_tok = _TB_DRUG_CLASSES.get(dlow) or _TB_DRUG_CLASSES.get(dslug) or "TB_DRUG"
+                        if cls_tok and cls_tok not in classes:
+                            classes.append(cls_tok)
             sc_str = "/".join(subclasses) if subclasses else "VARIANT_ONLY"
-            cls_str = "TB_DRUG" if subclasses else "VARIANT_ONLY"
-            sig = (sym, subtype, sc_str, method)
+            cls_str = "/".join(classes) if classes else ("TB_DRUG" if subclasses else "VARIANT_ONLY")
+            sig = (sym, subtype, cls_str, sc_str, method)
             if sig in seen:
                 continue
             seen.add(sig)
@@ -1710,6 +1809,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--out-json", required=True)
     ap.add_argument("--jobs", type=int, default=16)
     ap.add_argument("--ds-workers", type=int, default=8, help="Parallel dataset workers for Step 8 multi-block L2")
+    ap.add_argument(
+        "--include-legacy-blocks34",
+        action="store_true",
+        help="Opt-in inclusion of retired legacy Blocks 3 & 4 for backward reproducibility",
+    )
+    ap.add_argument(
+        "--disable-block2-1se-guard",
+        action="store_true",
+        help="Opt-in legacy unguarded Block 2 admission (default: Area 4B-v2 1-SE inner-CV guard)",
+    )
     ap.add_argument("--allow-synthetic-hashes", action="store_true")
     args = ap.parse_args(argv)
     run_species_pipeline(args)
