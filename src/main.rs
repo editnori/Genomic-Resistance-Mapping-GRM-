@@ -3415,6 +3415,10 @@ enum MicArmArg {
     /// Opt-in Wave 9A exact-anchored augmented-Lagrangian censored MIC GBT.
     #[value(name = "censoradmet-auglag")]
     CensorAdmetAugLag,
+    /// Opt-in Area 4B-v2 exact-anchored `AugLag` on Block 1 features with
+    /// study/lineage grouped inner-OOF exact-row `sigma` and dual-head clamping.
+    #[value(name = "oof-auglag-b1")]
+    OofAugLagB1,
 }
 
 impl From<MicArmArg> for grm::learn::micplan::Arm {
@@ -3433,6 +3437,7 @@ impl From<MicArmArg> for grm::learn::micplan::Arm {
             MicArmArg::TobitRe => Self::TobitRe,
             MicArmArg::PlateClampedSigma15Clip => Self::PlateClampedSigma15Clip,
             MicArmArg::CensorAdmetAugLag => Self::CensorAdmetAugLag,
+            MicArmArg::OofAugLagB1 => Self::OofAugLagB1,
         }
     }
 }

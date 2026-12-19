@@ -147,6 +147,76 @@ def target_prevalence_ece_and_metrics(
     return {"ece": float(ece), "brier": brier, "ppv": float(ppv), "npv": float(npv), "vme": vme, "me": me}
 
 
+def _softplus(u: float) -> float:
+    """Overflow-free `ln(1 + exp(u))`, exact parity with `src/learn/gbt.rs::softplus`."""
+    if u > 0.0:
+        return u + math.log1p(math.exp(-u))
+    return math.log1p(math.exp(u))
+
+
+def aft_interval_nll(mu: float, value: float, censor: str, sigma: float = 1.0) -> float:
+    """Interval-censored Logistic-AFT NLL `-ln P(Y* in I)` matching `src/learn/gbt.rs::aft_interval_nll`.
+
+    - `exact`:  `[v - 0.5, v + 0.5]`
+    - `left` / `atmost` / `at_most`: `(-inf, v + 0.5]`
+    - `right` / `above`: `(v + 0.5, +inf)` (integer dilution step `Y >= v + 1`)
+    """
+    if not (math.isfinite(sigma) and sigma > 0.0):
+        raise ValueError(f"sigma must be finite and positive, got {sigma}")
+    inv = 1.0 / float(sigma)
+    c = str(censor).lower()
+    if c == "exact":
+        a = (float(value) - 0.5 - float(mu)) * inv
+        b = (float(value) + 0.5 - float(mu)) * inv
+        nll = _softplus(a) + _softplus(-b) - math.log(-math.expm1(-inv))
+        return 0.0 if nll < 0.0 else float(nll)
+    if c in ("left", "atmost", "at_most"):
+        return float(_softplus(-((float(value) + 0.5 - float(mu)) * inv)))
+    if c in ("right", "above"):
+        return float(_softplus(((float(value) + 0.5 - float(mu)) * inv)))
+    raise ValueError(f"Unknown MIC censor mode: {censor!r}")
+
+
+def clinical_resistant_from_log2_mic(mu_log2: float, r_above: int) -> bool:
+    """Continuous clinical breakpoint classification matching `src/learn/gbt.rs::clinical_resistant`.
+
+    Integer dilution steps `<= r_above` are susceptible and `>= r_above + 1` are resistant;
+    the centered continuous decision boundary is strictly `mu_log2 > r_above + 0.5`
+    (never `mu_log2 > r_above`).
+    """
+    return bool(float(mu_log2) > float(r_above) + 0.5)
+
+
+def log2_mic_to_median_mg_per_l(mu_log2: float) -> float:
+    """Monotone median-invariance transform `2 ** mu_log2` in mg/L with zero Jensen bias.
+
+    Under `Y* = mu + sigma * eps` with symmetric `eps` (`median(eps) = 0`), `2^x` is
+    strictly increasing so `median(2^{Y*}) = 2^{median(Y*)} = 2^{mu}` regardless of `sigma`,
+    avoiding the positive Jensen inflation (and Logistic-tail divergence) of `E[2^{Y*}]`.
+    """
+    mu = float(mu_log2)
+    if not math.isfinite(mu):
+        raise ValueError(f"mu_log2 must be finite, got {mu_log2}")
+    return float(math.pow(2.0, mu))
+
+
+def log2_mic_quantile_interval_mg_per_l(
+    mu_log2: float,
+    sigma: float,
+    level: float = 0.80,
+) -> Tuple[float, float]:
+    """Monotone quantile-invariant predictive interval in mg/L under `Logistic(mu_log2, sigma)`."""
+    mu = float(mu_log2)
+    s = float(sigma)
+    lv = float(level)
+    if not (math.isfinite(mu) and math.isfinite(s) and s > 0.0):
+        raise ValueError(f"mu_log2 must be finite and sigma > 0, got mu={mu_log2}, sigma={sigma}")
+    if not (0.0 < lv < 1.0):
+        raise ValueError(f"level must lie in (0, 1), got {level}")
+    z = math.log((1.0 + lv) / (1.0 - lv))
+    return (float(math.pow(2.0, mu - z * s)), float(math.pow(2.0, mu + z * s)))
+
+
 def score_mic_predictions(
     tested_rows: Sequence[Dict[str, Any]],
     arm_field: str,
@@ -163,6 +233,10 @@ def score_mic_predictions(
     hinge_sum = 0.0
     nll_sum = 0.0
     nll_cnt = 0
+    nll_exact_sum = 0.0
+    nll_exact_cnt = 0
+    nll_cens_sum = 0.0
+    nll_cens_cnt = 0
 
     ca_ok = 0
     ca_tot = 0
@@ -190,32 +264,39 @@ def score_mic_predictions(
                 ea_exact_ok += 1
                 ea_all_ok += 1
             hinge_sum += err
-            # Interval NLL on [y - 0.5, y + 0.5] under Logistic(lat_f, eff_sigma).
-            p_hi = 1.0 / (1.0 + math.exp(-max(-40.0, min(40.0, (y_step + 0.5 - lat_f) / eff_sigma))))
-            p_lo = 1.0 / (1.0 + math.exp(-max(-40.0, min(40.0, (y_step - 0.5 - lat_f) / eff_sigma))))
-            nll_sum += -math.log(max(p_hi - p_lo, 1e-12))
+            row_nll = aft_interval_nll(lat_f, float(y_step), "exact", eff_sigma)
+            nll_sum += row_nll
             nll_cnt += 1
+            nll_exact_sum += row_nll
+            nll_exact_cnt += 1
         elif censor in ("left", "atmost", "at_most"):
             # True MIC <= y_step: consistent within +-1 dilution if pred <= y_step + 1.0
             if pred_f <= float(y_step) + 1.0 + 1e-9:
                 ea_all_ok += 1
             hinge_sum += max(0.0, pred_f - float(y_step))
-            p_hi = 1.0 / (1.0 + math.exp(-max(-40.0, min(40.0, (y_step + 0.5 - lat_f) / eff_sigma))))
-            nll_sum += -math.log(max(p_hi, 1e-12))
+            row_nll = aft_interval_nll(lat_f, float(y_step), "atmost", eff_sigma)
+            nll_sum += row_nll
             nll_cnt += 1
+            nll_cens_sum += row_nll
+            nll_cens_cnt += 1
         elif censor in ("right", "above"):
-            # True MIC >= y_step: consistent within +-1 dilution if pred >= y_step - 1.0
-            if pred_f >= float(y_step) - 1.0 - 1e-9:
+            # True MIC > y_step (integer dilution step >= y_step + 1; tail (y_step + 0.5, +inf)):
+            # consistent within +-1 dilution if pred >= (y_step + 1) - 1.0 == y_step,
+            # hinge violation = max(0.0, (y_step + 1.0) - pred).
+            # Exact parity with `src/learn/gbt.rs` lines 287 & 418.
+            if pred_f >= float(y_step) - 1e-9:
                 ea_all_ok += 1
-            hinge_sum += max(0.0, float(y_step) - pred_f)
-            p_lo = 1.0 / (1.0 + math.exp(-max(-40.0, min(40.0, (y_step - 0.5 - lat_f) / eff_sigma))))
-            nll_sum += -math.log(max(1.0 - p_lo, 1e-12))
+            hinge_sum += max(0.0, float(y_step) + 1.0 - pred_f)
+            row_nll = aft_interval_nll(lat_f, float(y_step), "above", eff_sigma)
+            nll_sum += row_nll
             nll_cnt += 1
+            nll_cens_sum += row_nll
+            nll_cens_cnt += 1
 
         if breakpoint_step is not None:
             # Exact parity with `src/learn/gbt.rs::DualHeadMicPrediction::clinical_resistant(r_above)`
             # and `src/curate.rs::call_from_mic`: integer step <= r_above is S, >= r_above + 1 is R.
-            pred_r = lat_f > float(breakpoint_step) + 0.5
+            pred_r = clinical_resistant_from_log2_mic(lat_f, breakpoint_step)
             ca_tot += 1
             if pred_r == res:
                 ca_ok += 1
@@ -235,6 +316,8 @@ def score_mic_predictions(
         "ea_all": (ea_all_ok / float(n_all)) if n_all > 0 else float("nan"),
         "hinge_mae": (hinge_sum / float(n_all)) if n_all > 0 else float("nan"),
         "interval_nll": (nll_sum / float(nll_cnt)) if nll_cnt > 0 else float("nan"),
+        "nll_exact": (nll_exact_sum / float(nll_exact_cnt)) if nll_exact_cnt > 0 else float("nan"),
+        "nll_censored": (nll_cens_sum / float(nll_cens_cnt)) if nll_cens_cnt > 0 else float("nan"),
         "ca": (ca_ok / float(ca_tot)) if ca_tot > 0 else float("nan"),
         "vme": (fn / float(tp + fn)) if (tp + fn) > 0 else float("nan"),
         "me": (fp / float(tn + fp)) if (tn + fp) > 0 else float("nan"),
