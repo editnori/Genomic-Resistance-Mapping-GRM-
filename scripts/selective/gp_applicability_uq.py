@@ -40,9 +40,21 @@ import math
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
-from scipy import linalg as sp_linalg
-from scipy import sparse as sp_sparse
-from scipy import stats as sp_stats
+
+try:
+    from scipy import linalg as sp_linalg
+except ImportError:
+    sp_linalg = None
+
+try:
+    from scipy import sparse as sp_sparse
+except ImportError:
+    sp_sparse = None
+
+try:
+    from scipy import stats as sp_stats
+except ImportError:
+    sp_stats = None
 
 GP_UQ_SCHEMA = "grm-gp-applicability-uq-v1"
 GP_UQ_ROLE = "applicability_domain_triage_only"
@@ -62,7 +74,126 @@ DEFAULT_OOD_QUANTILE = 0.95
 _JITTER_SCHEDULE: Tuple[float, ...] = (0.0, 1e-10, 1e-8, 1e-6, 1e-4, 1e-3, 1e-2, 1e-1, 1.0)
 _NYSTROM_BASE_NUGGET = 1e-6
 
-MatrixLike = Union[np.ndarray, sp_sparse.spmatrix]
+MatrixLike = Any
+
+
+def _is_sparse_matrix(X: Any) -> bool:
+    """Return True for SciPy sparse matrices/arrays or duck-typed sparse CSR/CSC objects."""
+    if sp_sparse is not None and sp_sparse.issparse(X):
+        return True
+    return (
+        not isinstance(X, np.ndarray)
+        and hasattr(X, "tocsr")
+        and hasattr(X, "toarray")
+        and hasattr(X, "multiply")
+        and hasattr(X, "data")
+    )
+
+
+def _solve_lower_triangular(L: np.ndarray, B: np.ndarray) -> np.ndarray:
+    """Solve `L X = B` for lower-triangular `L` using SciPy if available, else NumPy."""
+    if sp_linalg is not None:
+        return sp_linalg.solve_triangular(L, B, lower=True, check_finite=False)
+    return np.linalg.solve(L, B)
+
+
+def _average_ranks(x: np.ndarray) -> np.ndarray:
+    """Compute exact 1-based average ranks (midranks for ties) in pure NumPy."""
+    n = x.size
+    order = np.argsort(x, kind="mergesort")
+    xs = x[order]
+    ranks = np.empty(n, dtype=np.float64)
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and xs[j] == xs[i]:
+            j += 1
+        avg_rank = 0.5 * (i + j - 1) + 1.0
+        ranks[order[i:j]] = avg_rank
+        i = j
+    return ranks
+
+
+def _betacf(a: float, b: float, x: float) -> float:
+    """Evaluate continued fraction for regularized incomplete beta via Lentz's method."""
+    max_iter = 200
+    eps = 3.0e-12
+    fpmin = 1.0e-300
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, max_iter + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _betainc(a: float, b: float, x: float) -> float:
+    """Regularized incomplete beta function `I_x(a, b)` in pure Python math."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(
+        math.lgamma(a + b)
+        - math.lgamma(a)
+        - math.lgamma(b)
+        + a * math.log(x)
+        + b * math.log(1.0 - x)
+    )
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def _spearman_rho_and_pvalue(x: np.ndarray, y: np.ndarray) -> Tuple[float, float]:
+    """Compute Spearman rank correlation and two-sided p-value with pure-NumPy fallback."""
+    if sp_stats is not None:
+        res = sp_stats.spearmanr(x, y)
+        return float(res.statistic), float(res.pvalue)
+    n = int(x.size)
+    rx = _average_ranks(x)
+    ry = _average_ranks(y)
+    dx = rx - float(np.mean(rx))
+    dy = ry - float(np.mean(ry))
+    denom = float(math.sqrt(float(np.dot(dx, dx)) * float(np.dot(dy, dy))))
+    if denom <= 0.0:
+        return 0.0, 1.0
+    rho = float(np.clip(float(np.dot(dx, dy)) / denom, -1.0, 1.0))
+    if abs(rho) >= 1.0:
+        return rho, 0.0
+    if n <= 2:
+        return rho, 1.0
+    df = float(n - 2)
+    t_sq = (rho * rho * df) / max(1.0 - rho * rho, 1e-300)
+    pval = float(np.clip(_betainc(0.5 * df, 0.5, df / (df + t_sq)), 0.0, 1.0))
+    return rho, pval
 
 
 def assert_no_conformal_score_rescaling(*, allow_conformal_rescaling: bool = False) -> None:
@@ -117,9 +248,9 @@ def _validate_feature_matrix(
     *,
     expected_n_features: Optional[int] = None,
     name: str = "X",
-) -> Union[np.ndarray, sp_sparse.csr_matrix]:
-    """Validate dense or SciPy sparse 2D feature matrix and return float64 representation."""
-    if sp_sparse.issparse(X):
+) -> MatrixLike:
+    """Validate dense or sparse 2D feature matrix and return float64 representation."""
+    if _is_sparse_matrix(X):
         if X.ndim != 2:
             raise ValueError(f"{name} must be 2D, got ndim={X.ndim}")
         mat = X.tocsr().astype(np.float64, copy=False)
@@ -143,9 +274,9 @@ def _validate_feature_matrix(
     return mat
 
 
-def _row_sq_norms(X: Union[np.ndarray, sp_sparse.csr_matrix]) -> np.ndarray:
+def _row_sq_norms(X: MatrixLike) -> np.ndarray:
     """Compute squared L2 norm per row identically for dense and sparse matrices."""
-    if sp_sparse.issparse(X):
+    if _is_sparse_matrix(X):
         sq = np.asarray(X.multiply(X).sum(axis=1), dtype=np.float64).ravel()
     else:
         sq = np.sum(X * X, axis=1, dtype=np.float64)
@@ -153,14 +284,15 @@ def _row_sq_norms(X: Union[np.ndarray, sp_sparse.csr_matrix]) -> np.ndarray:
 
 
 def _dot_matrix(
-    X: Union[np.ndarray, sp_sparse.csr_matrix],
-    Y: Union[np.ndarray, sp_sparse.csr_matrix],
+    X: MatrixLike,
+    Y: MatrixLike,
 ) -> np.ndarray:
     """Compute dense float64 inner-product matrix `X @ Y.T` for dense/sparse combinations."""
-    x_sp = sp_sparse.issparse(X)
-    y_sp = sp_sparse.issparse(Y)
+    x_sp = _is_sparse_matrix(X)
+    y_sp = _is_sparse_matrix(Y)
     if x_sp and y_sp:
-        return np.asarray((X @ Y.T).toarray(), dtype=np.float64)
+        prod = X @ Y.T
+        return np.asarray(prod.toarray() if hasattr(prod, "toarray") else prod, dtype=np.float64)
     if x_sp and not y_sp:
         return np.asarray(X @ Y.T, dtype=np.float64)
     if not x_sp and y_sp:
@@ -177,15 +309,23 @@ def _cholesky_with_jitter(
     n = gram.shape[0]
     sym = 0.5 * (gram + gram.T)
     diag_idx = np.arange(n)
+    chol_errors: Tuple[type[BaseException], ...] = (
+        (np.linalg.LinAlgError, sp_linalg.LinAlgError)
+        if sp_linalg is not None
+        else (np.linalg.LinAlgError,)
+    )
 
     last_err: Optional[Exception] = None
     for jitter in _JITTER_SCHEDULE:
         work = sym.copy()
         work[diag_idx, diag_idx] += float(base_diag_add) + float(jitter)
         try:
-            L = sp_linalg.cholesky(work, lower=True, check_finite=False)
+            if sp_linalg is not None:
+                L = sp_linalg.cholesky(work, lower=True, check_finite=False)
+            else:
+                L = np.linalg.cholesky(work)
             return L, float(jitter)
-        except sp_linalg.LinAlgError as exc:
+        except chol_errors as exc:
             last_err = exc
             continue
 
@@ -247,9 +387,7 @@ def summarize_uq_stratification(
         spearman_rho = 0.0
         spearman_pvalue = 1.0
     else:
-        res = sp_stats.spearmanr(sig, err)
-        rho = float(res.statistic)
-        pval = float(res.pvalue)
+        rho, pval = _spearman_rho_and_pvalue(sig, err)
         spearman_rho = 0.0 if not math.isfinite(rho) else rho
         spearman_pvalue = 1.0 if not math.isfinite(pval) else pval
 
@@ -339,7 +477,7 @@ class MultiKernelGPApplicabilityUQ:
         self.train_loo_sigma_: Optional[np.ndarray] = None
         self.train_loo_sigma_summary_: Dict[str, float] = {}
 
-        self._X_ref: Optional[Union[np.ndarray, sp_sparse.csr_matrix]] = None
+        self._X_ref: Optional[MatrixLike] = None
         self._ref_sq_norms: Optional[np.ndarray] = None
         self._L_exact: Optional[np.ndarray] = None
         self._L_m: Optional[np.ndarray] = None
@@ -362,8 +500,8 @@ class MultiKernelGPApplicabilityUQ:
 
     def _compute_kernel_matrix(
         self,
-        X: Union[np.ndarray, sp_sparse.csr_matrix],
-        Y: Union[np.ndarray, sp_sparse.csr_matrix],
+        X: MatrixLike,
+        Y: MatrixLike,
         *,
         sq_x: Optional[np.ndarray] = None,
         sq_y: Optional[np.ndarray] = None,
@@ -398,7 +536,7 @@ class MultiKernelGPApplicabilityUQ:
 
     def _estimate_rbf_med_sq_dist(
         self,
-        X_ref: Union[np.ndarray, sp_sparse.csr_matrix],
+        X_ref: MatrixLike,
         sq_ref: np.ndarray,
     ) -> float:
         """Compute pairwise median squared distance strictly on `X_ref` (subset of `X_train`)."""
@@ -446,12 +584,7 @@ class MultiKernelGPApplicabilityUQ:
 
             # Exact GP leave-one-out latent predictive standard deviation on X_train:
             # var_LOO(x_i) = 1 / (C^{-1})_{ii} - (noise_var + jitter).
-            L_inv = sp_linalg.solve_triangular(
-                L,
-                np.eye(n_train, dtype=np.float64),
-                lower=True,
-                check_finite=False,
-            )
+            L_inv = _solve_lower_triangular(L, np.eye(n_train, dtype=np.float64))
             diag_c_inv = np.sum(L_inv * L_inv, axis=0)
             eff_noise = self.noise_var + float(jitter)
             loo_var = np.maximum(1.0 / np.maximum(diag_c_inv, 1e-30) - eff_noise, 0.0)
@@ -488,7 +621,7 @@ class MultiKernelGPApplicabilityUQ:
                     sq_y=sq_c,
                     med_sq_dist=self.rbf_med_sq_dist_,
                 )
-                A_c = sp_linalg.solve_triangular(L_m, K_mc, lower=True, check_finite=False)
+                A_c = _solve_lower_triangular(L_m, K_mc)
                 k_cc = self._compute_kernel_diag(sq_c)
                 q_diag = np.sum(A_c * A_c, axis=0)
                 lam_c = self.noise_var + np.maximum(k_cc - q_diag, 0.0)
@@ -516,11 +649,11 @@ class MultiKernelGPApplicabilityUQ:
                     sq_y=sq_c,
                     med_sq_dist=self.rbf_med_sq_dist_,
                 )
-                A_c = sp_linalg.solve_triangular(L_m, K_mc, lower=True, check_finite=False)
+                A_c = _solve_lower_triangular(L_m, K_mc)
                 k_cc = self._compute_kernel_diag(sq_c)
                 q_diag = np.sum(A_c * A_c, axis=0)
                 lam_c = self.noise_var + np.maximum(k_cc - q_diag, 0.0)
-                W_c = sp_linalg.solve_triangular(L_b, A_c, lower=True, check_finite=False)
+                W_c = _solve_lower_triangular(L_b, A_c)
                 w_sq = np.sum(W_c * W_c, axis=0)
                 diag_c_inv = (1.0 / lam_c) * np.maximum(1.0 - w_sq / lam_c, 1e-12)
                 loo_var_c = np.maximum(1.0 / diag_c_inv - self.noise_var, 0.0)
@@ -573,27 +706,12 @@ class MultiKernelGPApplicabilityUQ:
 
             if self.approximation_mode_ == "exact":
                 assert self._L_exact is not None
-                V = sp_linalg.solve_triangular(
-                    self._L_exact,
-                    K_cross,
-                    lower=True,
-                    check_finite=False,
-                )
+                V = _solve_lower_triangular(self._L_exact, K_cross)
                 var_b = np.maximum(k_self - np.sum(V * V, axis=0), 0.0)
             else:
                 assert self._L_m is not None and self._L_b is not None
-                V = sp_linalg.solve_triangular(
-                    self._L_m,
-                    K_cross,
-                    lower=True,
-                    check_finite=False,
-                )
-                W = sp_linalg.solve_triangular(
-                    self._L_b,
-                    V,
-                    lower=True,
-                    check_finite=False,
-                )
+                V = _solve_lower_triangular(self._L_m, K_cross)
+                W = _solve_lower_triangular(self._L_b, V)
                 var_b = np.maximum(
                     k_self - np.sum(V * V, axis=0) + np.sum(W * W, axis=0),
                     0.0,

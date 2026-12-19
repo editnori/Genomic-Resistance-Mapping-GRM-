@@ -11,7 +11,11 @@ import unittest
 from pathlib import Path
 
 import numpy as np
-from scipy import sparse as sp_sparse
+
+try:
+    from scipy import sparse as sp_sparse
+except ImportError:
+    sp_sparse = None
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "scripts" / "selective"))
@@ -32,6 +36,73 @@ from prob_combiner import (  # noqa: E402
     pool_linear_mean,
     pool_pseudo_huber_logit,
 )
+
+
+class _NumpySparseMatrix:
+    """Minimal pure-NumPy CSR/CSC-compatible sparse wrapper for stdlib+numpy CI parity."""
+
+    def __init__(self, arr: np.ndarray, *, fmt: str = "csr") -> None:
+        self._arr = np.asarray(arr, dtype=np.float64)
+        self.format = fmt
+
+    @property
+    def ndim(self) -> int:
+        return self._arr.ndim
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return self._arr.shape
+
+    @property
+    def data(self) -> np.ndarray:
+        return self._arr[self._arr != 0.0]
+
+    @property
+    def T(self) -> "_NumpySparseMatrix":
+        return _NumpySparseMatrix(self._arr.T, fmt="csc" if self.format == "csr" else "csr")
+
+    def tocsr(self) -> "_NumpySparseMatrix":
+        return _NumpySparseMatrix(self._arr, fmt="csr")
+
+    def toarray(self) -> np.ndarray:
+        return self._arr.copy()
+
+    def astype(self, dtype: object, copy: bool = False) -> "_NumpySparseMatrix":
+        arr = self._arr.astype(dtype, copy=copy)
+        return _NumpySparseMatrix(arr, fmt=self.format)
+
+    def copy(self) -> "_NumpySparseMatrix":
+        return _NumpySparseMatrix(self._arr.copy(), fmt=self.format)
+
+    def multiply(self, other: object) -> "_NumpySparseMatrix":
+        other_arr = other.toarray() if hasattr(other, "toarray") else np.asarray(other)
+        return _NumpySparseMatrix(self._arr * other_arr, fmt=self.format)
+
+    def sum(self, axis: int | None = None) -> np.ndarray:
+        return np.sum(self._arr, axis=axis, keepdims=(axis is not None))
+
+    def __matmul__(self, other: object) -> object:
+        if isinstance(other, _NumpySparseMatrix):
+            return _NumpySparseMatrix(self._arr @ other._arr, fmt="csr")
+        return self._arr @ np.asarray(other)
+
+    def __rmatmul__(self, other: object) -> np.ndarray:
+        return np.asarray(other) @ self._arr
+
+    def __getitem__(self, key: object) -> "_NumpySparseMatrix":
+        return _NumpySparseMatrix(self._arr[key], fmt=self.format)
+
+
+def _to_csr(arr: np.ndarray) -> object:
+    if sp_sparse is not None:
+        return sp_sparse.csr_matrix(arr)
+    return _NumpySparseMatrix(arr, fmt="csr")
+
+
+def _to_csc(arr: np.ndarray) -> object:
+    if sp_sparse is not None:
+        return sp_sparse.csc_matrix(arr)
+    return _NumpySparseMatrix(arr, fmt="csc")
 
 
 def _balanced_accuracy(y_true: np.ndarray, y_pred: np.ndarray) -> float:
@@ -104,24 +175,29 @@ class TestMultiKernelGPApplicabilityUQ(unittest.TestCase):
         # Include an all-zero row to test eps stability identically in dense & sparse.
         X_te_dense[0, :] = 0.0
 
-        X_tr_csr = sp_sparse.csr_matrix(X_tr_dense)
-        X_te_csr = sp_sparse.csr_matrix(X_te_dense)
-        X_tr_csc = sp_sparse.csc_matrix(X_tr_dense)
-        X_te_csc = sp_sparse.csc_matrix(X_te_dense)
+        X_tr_csr = _to_csr(X_tr_dense)
+        X_te_csr = _to_csr(X_te_dense)
+        X_tr_csc = _to_csc(X_tr_dense)
+        X_te_csc = _to_csc(X_te_dense)
+        X_tr_duck = _NumpySparseMatrix(X_tr_dense, fmt="csr")
+        X_te_duck = _NumpySparseMatrix(X_te_dense, fmt="csc")
 
         weights = {"linear": 0.25, "tanimoto": 0.45, "rbf": 0.30}
         uq_dense = MultiKernelGPApplicabilityUQ(kernel_weights=weights, noise_var=1e-2).fit(X_tr_dense)
         uq_csr = MultiKernelGPApplicabilityUQ(kernel_weights=weights, noise_var=1e-2).fit(X_tr_csr)
         uq_csc = MultiKernelGPApplicabilityUQ(kernel_weights=weights, noise_var=1e-2).fit(X_tr_csc)
+        uq_duck = MultiKernelGPApplicabilityUQ(kernel_weights=weights, noise_var=1e-2).fit(X_tr_duck)
 
         sig_dense = uq_dense.predict_sigma(X_te_dense)
         sig_csr = uq_csr.predict_sigma(X_te_csr)
         sig_csc = uq_csc.predict_sigma(X_te_csc)
         sig_mixed = uq_csr.predict_sigma(X_te_dense)
+        sig_duck = uq_duck.predict_sigma(X_te_duck)
 
         self.assertLess(float(np.max(np.abs(sig_dense - sig_csr))), 1e-10)
         self.assertLess(float(np.max(np.abs(sig_dense - sig_csc))), 1e-10)
         self.assertLess(float(np.max(np.abs(sig_dense - sig_mixed))), 1e-10)
+        self.assertLess(float(np.max(np.abs(sig_dense - sig_duck))), 1e-10)
         self.assertLess(abs(uq_dense.rbf_med_sq_dist_ - uq_csr.rbf_med_sq_dist_), 1e-10)
         self.assertLess(abs(uq_dense.borderline_threshold_ - uq_csr.borderline_threshold_), 1e-10)
         self.assertLess(abs(uq_dense.ood_threshold_ - uq_csr.ood_threshold_), 1e-10)
@@ -157,8 +233,8 @@ class TestMultiKernelGPApplicabilityUQ(unittest.TestCase):
         # Also check dense vs sparse CSR agreement in Nystrom mode and batch_size invariance.
         uq_sp = MultiKernelGPApplicabilityUQ(
             max_exact_n=80, random_state=777, noise_var=1e-2, batch_size=64
-        ).fit(sp_sparse.csr_matrix(X_train))
-        sig_sp = uq_sp.predict_sigma(sp_sparse.csr_matrix(X_test))
+        ).fit(_to_csr(X_train))
+        sig_sp = uq_sp.predict_sigma(_to_csr(X_test))
         self.assertLess(float(np.max(np.abs(sig_a - sig_sp))), 1e-10)
 
         uq_single_batch = MultiKernelGPApplicabilityUQ(

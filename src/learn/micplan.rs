@@ -1178,7 +1178,8 @@ pub fn calibrate_auglag_inner_oof_sigma(
     for (j, inner_val) in inner_folds.iter().enumerate() {
         let inner_tr_all = train.and_not(inner_val);
         if inner_tr_all.count() < 2 {
-            let base = gbt::auglag_censored_base(value, censor, w_exact, lambda_cens, &inner_tr_all);
+            let base =
+                gbt::auglag_censored_base(value, censor, w_exact, lambda_cens, &inner_tr_all);
             for i in inner_val.iter_ones() {
                 oof_pred[i] = base;
             }
@@ -2530,11 +2531,8 @@ impl FoldCtx<'_> {
                             } else {
                                 "k31_fallback"
                             };
-                            let oof_seed = self
-                                .cfg
-                                .seed
-                                .wrapping_add(f as u64)
-                                .wrapping_add(70_003);
+                            let oof_seed =
+                                self.cfg.seed.wrapping_add(f as u64).wrapping_add(70_003);
                             match calibrate_auglag_inner_oof_sigma(
                                 raw_x,
                                 self.y,
@@ -2577,7 +2575,8 @@ impl FoldCtx<'_> {
                                     } else {
                                         let mut disagreements = 0usize;
                                         for i in test.iter_ones() {
-                                            let dh = bounds.dual_head_predict(pred_latent[i], sigma);
+                                            let dh =
+                                                bounds.dual_head_predict(pred_latent[i], sigma);
                                             if let Some(bp) = fold.breakpoint
                                                 && dh.clinical_resistant(bp.r_above)
                                                     != dh.clamped_clinical_resistant(bp.r_above)
@@ -2639,7 +2638,9 @@ impl FoldCtx<'_> {
                         lambda_cens,
                     );
                     if ens.val_score.is_finite()
-                        && best_ens.as_ref().is_none_or(|b| ens.val_score < b.1.val_score)
+                        && best_ens
+                            .as_ref()
+                            .is_none_or(|b| ens.val_score < b.1.val_score)
                     {
                         best_ens = Some((lambda_cens, ens));
                     }
@@ -2652,11 +2653,7 @@ impl FoldCtx<'_> {
                         } else {
                             "k31_fallback"
                         };
-                        let oof_seed = self
-                            .cfg
-                            .seed
-                            .wrapping_add(f as u64)
-                            .wrapping_add(70_003);
+                        let oof_seed = self.cfg.seed.wrapping_add(f as u64).wrapping_add(70_003);
                         match calibrate_auglag_ens_inner_oof_sigma(
                             raw_x,
                             self.y,
@@ -3220,8 +3217,7 @@ pub fn fit_plan_with_options(
             .iter()
             .any(|&i| !out.oof_auglag_b1_latent[i].is_some_and(f64::is_finite))
     {
-        out.oof_auglag_b1_unavailable =
-            Some("a latent prediction is not a finite number".into());
+        out.oof_auglag_b1_unavailable = Some("a latent prediction is not a finite number".into());
         out.oof_auglag_b1.iter_mut().for_each(|p| *p = None);
     }
     if out.oof_auglag_b1_unavailable.is_some() {
@@ -6025,7 +6021,7 @@ mod tests {
 
     #[test]
     fn oof_auglag_b1_study_and_lineage_grouped_sigma_prevents_insample_underdispersion_and_poisoning()
-    {
+     {
         // Synthetic 180-sample cohort across 6 studies and 18 lineages with mixed exact,
         // left-censored, and right-censored MICs. Features 0..2 are causal; features 2..20
         // are random/study-confounded noise features that a GBT overfits in-sample.
@@ -6361,8 +6357,10 @@ mod tests {
             // Candidate B: exact MAE = 1.0, censored violation MAE = 0.0 -> anchored = 1.0 + 0.0 = 1.00.
             // (Pooled censored_mae would be (2.0 + 0.0)/10 = 0.20, drowning out exact rows!)
             let pred_cens_good = [2.0, 3.0, -2.5, -2.5, -2.5, -2.5, 4.5, 4.5, 4.5, 4.5];
-            let (s_a, ex_a, ce_a) = exact_anchored_val_loss(&pred_exact_good, &value, &censor, &mask);
-            let (s_b, ex_b, ce_b) = exact_anchored_val_loss(&pred_cens_good, &value, &censor, &mask);
+            let (s_a, ex_a, ce_a) =
+                exact_anchored_val_loss(&pred_exact_good, &value, &censor, &mask);
+            let (s_b, ex_b, ce_b) =
+                exact_anchored_val_loss(&pred_cens_good, &value, &censor, &mask);
             assert!((ex_a.unwrap() - 0.1).abs() < 1e-12);
             assert!((ce_a.unwrap() - 0.8).abs() < 1e-12);
             assert!((s_a - 0.3).abs() < 1e-12);
@@ -6432,7 +6430,11 @@ mod tests {
         let mut y_idx = Vec::new();
         for (i, (&r0, &r1)) in rows[0].iter().zip(&rows[1]).enumerate().take(n) {
             let sig = -2 + 3 * i32::from(r0) + 2 * i32::from(r1);
-            let heavy = if i % 23 == 0 { 4 } else { rng.random_range(-1..=1) };
+            let heavy = if i % 23 == 0 {
+                4
+            } else {
+                rng.random_range(-1..=1)
+            };
             let raw = sig + heavy;
             // ~35% exact (i % 20 < 7), ~65% left/right censored.
             let (log2, censor) = if i % 20 < 7 {
@@ -6507,7 +6509,10 @@ mod tests {
             .oof_auglag_ens_b1
             .as_ref()
             .expect("oof_auglag_ens_b1 fold present");
-        assert_eq!(f_ens, fit_ens_2.folds[0].oof_auglag_ens_b1.as_ref().unwrap());
+        assert_eq!(
+            f_ens,
+            fit_ens_2.folds[0].oof_auglag_ens_b1.as_ref().unwrap()
+        );
         assert_eq!(f_ens.feature_source, "block1_program");
         assert!(gbt::AUGLAG_LAMBDAS.contains(&f_ens.lambda_cens));
         assert_eq!(f_ens.trees, f_ens.head_trees.iter().sum::<usize>());
@@ -6581,10 +6586,7 @@ mod tests {
             }
         }
         assert_eq!(max_abs_diff, 0.0);
-        let f_ens_p = fit_ens_poison.folds[0]
-            .oof_auglag_ens_b1
-            .as_ref()
-            .unwrap();
+        let f_ens_p = fit_ens_poison.folds[0].oof_auglag_ens_b1.as_ref().unwrap();
         assert_eq!(f_ens.lambda_cens, f_ens_p.lambda_cens);
         assert_eq!(f_ens.head_trees, f_ens_p.head_trees);
         assert_eq!(f_ens.head_weights, f_ens_p.head_weights);

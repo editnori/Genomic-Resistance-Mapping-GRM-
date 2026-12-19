@@ -3017,9 +3017,15 @@ mod tests {
             for &v in &[-3.0, 0.0, 2.0, 5.0] {
                 // AtMost(v): feasible region is f <= v (including exact boundary f == v).
                 for &f in &[v - 5.0, v - 0.5, v] {
-                    let loss = auglag_censored_loss(f, v, Censor::AtMost, AUGLAG_W_EXACT, lambda_cens);
-                    let (g, h) =
-                        auglag_censored_grad_hess(f, v, Censor::AtMost, AUGLAG_W_EXACT, lambda_cens);
+                    let loss =
+                        auglag_censored_loss(f, v, Censor::AtMost, AUGLAG_W_EXACT, lambda_cens);
+                    let (g, h) = auglag_censored_grad_hess(
+                        f,
+                        v,
+                        Censor::AtMost,
+                        AUGLAG_W_EXACT,
+                        lambda_cens,
+                    );
                     assert_eq!(loss, 0.0, "AtMost feasible loss must be 0 at f={f}, v={v}");
                     assert_eq!(
                         (g, h),
@@ -3034,14 +3040,20 @@ mod tests {
                     );
                 }
                 // Violated AtMost(v): f > v has strictly positive gradient lambda_cens * (f - v).
-                let (g_viol, h_viol) =
-                    auglag_censored_grad_hess(v + 0.75, v, Censor::AtMost, AUGLAG_W_EXACT, lambda_cens);
+                let (g_viol, h_viol) = auglag_censored_grad_hess(
+                    v + 0.75,
+                    v,
+                    Censor::AtMost,
+                    AUGLAG_W_EXACT,
+                    lambda_cens,
+                );
                 assert!((g_viol - lambda_cens * 0.75).abs() < 1e-12);
                 assert_eq!(h_viol, lambda_cens);
 
                 // Above(v): true step >= v + 1, so feasible region is f >= v + 1 (including f == v + 1).
                 for &f in &[v + 1.0, v + 1.5, v + 6.0] {
-                    let loss = auglag_censored_loss(f, v, Censor::Above, AUGLAG_W_EXACT, lambda_cens);
+                    let loss =
+                        auglag_censored_loss(f, v, Censor::Above, AUGLAG_W_EXACT, lambda_cens);
                     let (g, h) =
                         auglag_censored_grad_hess(f, v, Censor::Above, AUGLAG_W_EXACT, lambda_cens);
                     assert_eq!(loss, 0.0, "Above feasible loss must be 0 at f={f}, v={v}");
@@ -3058,8 +3070,13 @@ mod tests {
                     );
                 }
                 // Violated Above(v): f < v + 1 has strictly negative gradient lambda_cens * (f - (v + 1)).
-                let (g_viol, h_viol) =
-                    auglag_censored_grad_hess(v + 0.25, v, Censor::Above, AUGLAG_W_EXACT, lambda_cens);
+                let (g_viol, h_viol) = auglag_censored_grad_hess(
+                    v + 0.25,
+                    v,
+                    Censor::Above,
+                    AUGLAG_W_EXACT,
+                    lambda_cens,
+                );
                 assert!((g_viol - (-lambda_cens * 0.75)).abs() < 1e-12);
                 assert_eq!(h_viol, lambda_cens);
             }
@@ -3069,7 +3086,9 @@ mod tests {
     #[test]
     fn exact_row_sigma_calibration_minimizes_exact_nll_and_is_outer_poison_invariant() {
         // 8 exact rows with moderate residuals (~1.5 dilutions), 2 censored rows, and 2 outer test rows.
-        let value = vec![0.0, 1.0, 2.0, -1.0, 0.0, 1.0, 2.0, -1.0, -3.0, 5.0, 0.0, 1.0];
+        let value = vec![
+            0.0, 1.0, 2.0, -1.0, 0.0, 1.0, 2.0, -1.0, -3.0, 5.0, 0.0, 1.0,
+        ];
         let censor = vec![
             Censor::Exact,
             Censor::Exact,
@@ -3092,11 +3111,16 @@ mod tests {
         ];
         let mask = Bits::from_indices(12, 0..10);
 
-        let (s_large, n_ex_l, nll_l) = calibrate_exact_row_sigma(&pred_large, &value, &censor, &mask);
-        let (s_small, n_ex_s, nll_s) = calibrate_exact_row_sigma(&pred_small, &value, &censor, &mask);
+        let (s_large, n_ex_l, nll_l) =
+            calibrate_exact_row_sigma(&pred_large, &value, &censor, &mask);
+        let (s_small, n_ex_s, nll_s) =
+            calibrate_exact_row_sigma(&pred_small, &value, &censor, &mask);
         assert_eq!(n_ex_l, 8);
         assert_eq!(n_ex_s, 8);
-        assert!(s_large > s_small, "larger exact residuals must yield larger sigma: {s_large} vs {s_small}");
+        assert!(
+            s_large > s_small,
+            "larger exact residuals must yield larger sigma: {s_large} vs {s_small}"
+        );
         assert!((OOF_SIGMA_MIN..=OOF_SIGMA_MAX).contains(&s_large));
         assert!((OOF_SIGMA_MIN..=OOF_SIGMA_MAX).contains(&s_small));
         assert!(nll_l.is_finite() && nll_s.is_finite());
@@ -3125,14 +3149,16 @@ mod tests {
         pred_poison[9] = f64::NAN;
         pred_poison[10] = f64::NAN;
         pred_poison[11] = f64::NAN;
-        let (s_p, n_p, nll_p) = calibrate_exact_row_sigma(&pred_poison, &value_poison, &censor, &mask);
+        let (s_p, n_p, nll_p) =
+            calibrate_exact_row_sigma(&pred_poison, &value_poison, &censor, &mask);
         assert_eq!(s_large.to_bits(), s_p.to_bits());
         assert_eq!(n_ex_l, n_p);
         assert_eq!(nll_l.to_bits(), nll_p.to_bits());
 
         // No exact rows in mask -> clean fallback to OOF_SIGMA_DEFAULT.
         let cens_only = Bits::from_indices(12, 8..10);
-        let (s_def, n_def, nll_def) = calibrate_exact_row_sigma(&pred_large, &value, &censor, &cens_only);
+        let (s_def, n_def, nll_def) =
+            calibrate_exact_row_sigma(&pred_large, &value, &censor, &cens_only);
         assert_eq!(s_def, OOF_SIGMA_DEFAULT);
         assert_eq!(n_def, 0);
         assert!(nll_def.is_nan());
@@ -3259,7 +3285,11 @@ mod tests {
         for &eps in &[0.05, L1_CENSORED_EPS, 0.5] {
             for &lambda_cens in &[0.0, 0.25, 1.0, 4.0] {
                 for &(censor, v, fs) in &[
-                    (Censor::Exact, 2.0, &[-10.0, 1.5, 1.97, 2.0, 2.03, 2.5, 12.0][..]),
+                    (
+                        Censor::Exact,
+                        2.0,
+                        &[-10.0, 1.5, 1.97, 2.0, 2.03, 2.5, 12.0][..],
+                    ),
                     (Censor::AtMost, 1.0, &[-5.0, 0.5, 1.03, 1.5, 6.0][..]),
                     (Censor::Above, 3.0, &[-2.0, 2.5, 3.97, 4.5, 10.0][..]),
                 ] {
@@ -3331,7 +3361,8 @@ mod tests {
     }
 
     #[test]
-    fn pseudo_huber_and_l1_censored_converge_deterministically_on_heavy_tailed_censored_regression() {
+    fn pseudo_huber_and_l1_censored_converge_deterministically_on_heavy_tailed_censored_regression()
+    {
         // Synthetic heavy-tailed censored dataset:
         // Carriers of f0 have true log2 MIC = +3.0, non-carriers have true log2 MIC = -2.0.
         // 10% of exact fitting samples suffer extreme +25 / -25 log2 outliers;

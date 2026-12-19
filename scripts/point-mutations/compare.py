@@ -2296,8 +2296,8 @@ def inner_cv_balanced_accuracy_1se_guard(
     }
 
 
-ANCHOR2_SCALING_MODES: tuple[str, str] = ("gram_trace", "column_width")
-ANCHOR2_TRACE_FLOOR: float = 1e-12
+ANCHOR_TWO_SCALING_MODES: tuple[str, str] = ("gram_trace", "column_width")
+ANCHOR_TWO_TRACE_FLOOR: float = 1e-12
 
 
 def compute_anchor2_block_scales(
@@ -2305,7 +2305,7 @@ def compute_anchor2_block_scales(
     sub_n: int,
     *,
     scaling: str = "gram_trace",
-    trace_floor: float = ANCHOR2_TRACE_FLOOR,
+    trace_floor: float = ANCHOR_TWO_TRACE_FLOOR,
 ) -> tuple[float, ...]:
     """Compute fold-isolated Anchor 2 per-block penalty scales from inner training folds.
 
@@ -2315,9 +2315,9 @@ def compute_anchor2_block_scales(
       scaled as ``trace_g / min_trace``.
     - ``"column_width"``: legacy column-count scaling ``mean_width / min_width``.
     """
-    if scaling not in ANCHOR2_SCALING_MODES:
+    if scaling not in ANCHOR_TWO_SCALING_MODES:
         raise ValueError(
-            f"anchor2_scaling must be one of {ANCHOR2_SCALING_MODES}, got {scaling!r}"
+            f"anchor2_scaling must be one of {ANCHOR_TWO_SCALING_MODES}, got {scaling!r}"
         )
     if sub_n <= 0:
         return ()
@@ -2380,9 +2380,9 @@ def evaluate_block_l2_fold(
     `block0_kg_plus_b1`) by `> guard_se_mult * SE`. Otherwise the model falls back
     cleanly to the base block set alone with zero contamination from rejected blocks.
     """
-    if anchor2_scaling not in ANCHOR2_SCALING_MODES:
+    if anchor2_scaling not in ANCHOR_TWO_SCALING_MODES:
         raise ValueError(
-            f"anchor2_scaling must be one of {ANCHOR2_SCALING_MODES}, got {anchor2_scaling!r}"
+            f"anchor2_scaling must be one of {ANCHOR_TWO_SCALING_MODES}, got {anchor2_scaling!r}"
         )
     n_blocks = len(block_arms)
     _need(n_blocks >= 1, "evaluate_block_l2_fold requires at least one block arm")

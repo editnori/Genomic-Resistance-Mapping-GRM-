@@ -5687,8 +5687,18 @@ mod tests {
         assert_eq!(acc_guarded.tn, acc_legacy.tn);
         // Guarded set coverage strictly improves when empty sets become {R, S}.
         assert!(
-            acc_guarded.set_true_label_coverage.as_ref().unwrap().rate.unwrap()
-                > acc_legacy.set_true_label_coverage.as_ref().unwrap().rate.unwrap()
+            acc_guarded
+                .set_true_label_coverage
+                .as_ref()
+                .unwrap()
+                .rate
+                .unwrap()
+                > acc_legacy
+                    .set_true_label_coverage
+                    .as_ref()
+                    .unwrap()
+                    .rate
+                    .unwrap()
         );
 
         // 4. NonEmptyMondrianCalibrator: well-separated training fold gives tight q_r + q_s < 1,
@@ -5727,7 +5737,13 @@ mod tests {
                 0 => 0.45,
                 1 => 0.50,
                 2 => 0.55,
-                _ => if i % 8 == 3 { 0.95 } else { 0.05 },
+                _ => {
+                    if i % 8 == 3 {
+                        0.95
+                    } else {
+                        0.05
+                    }
+                }
             })
             .collect();
         let test_labels: Vec<bool> = (0..40).map(|i| i % 2 == 0).collect();
@@ -5742,7 +5758,10 @@ mod tests {
                 !rr && !rs
             })
             .count();
-        assert!(raw_empties > 0, "expected shifted test scores to trigger raw empty sets");
+        assert!(
+            raw_empties > 0,
+            "expected shifted test scores to trigger raw empty sets"
+        );
 
         let summ_sym = cal
             .evaluate(&test_scores, &test_labels, ConformalV2Preset::Symmetric)
