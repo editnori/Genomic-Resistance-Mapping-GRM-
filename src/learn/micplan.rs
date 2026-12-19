@@ -83,6 +83,10 @@ pub const AFT_SIGMAS: [f64; 3] = [0.5, 1.0, 1.5];
 /// so each fold's SPD Cholesky in Laplace-EM stays fast on large K31 cohorts.
 pub const TOBIT_RE_MAX_FIXED: usize = 64;
 
+/// Default maximum number of grouped inner-OOF folds used to calibrate exact-row
+/// predictive scale `sigma` for Area 4B-v2 `oof-auglag-b1`.
+pub const OOF_INNER_FOLDS: usize = 5;
+
 /// A model `grm learn --exp-mic` can fit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -104,6 +108,11 @@ pub enum Arm {
     /// Opt-in Wave 9A exact-anchored augmented-Lagrangian censored MIC GBT.
     #[serde(rename = "censoradmet-auglag")]
     CensorAdmetAugLag,
+    /// Opt-in Area 4B-v2 winning MIC engine (`oof__auglag__b1`): exact-anchored
+    /// `Objective::AugLagCensored` on Block 1 features + study/lineage grouped
+    /// inner-OOF exact-row `sigma` calibration + breakpoint-guarded dual-head clamping.
+    #[serde(rename = "oof-auglag-b1")]
+    OofAugLagB1,
 }
 
 impl Arm {
@@ -116,13 +125,16 @@ impl Arm {
     }
 
     /// Whether this arm accepts optional AMRFinderPlus program tables
-    /// (`TobitRe`, `PlateClampedSigma15Clip`, and `CensorAdmetAugLag` use them
-    /// when supplied, else fall back to K31 features).
+    /// (`TobitRe`, `PlateClampedSigma15Clip`, `CensorAdmetAugLag`, and
+    /// `OofAugLagB1` use them when supplied, else fall back to K31 features).
     pub fn accepts_program_tables(self) -> bool {
         self.requires_program_tables()
             || matches!(
                 self,
-                Arm::TobitRe | Arm::PlateClampedSigma15Clip | Arm::CensorAdmetAugLag
+                Arm::TobitRe
+                    | Arm::PlateClampedSigma15Clip
+                    | Arm::CensorAdmetAugLag
+                    | Arm::OofAugLagB1
             )
     }
 }
@@ -322,6 +334,45 @@ pub struct AugLagFold {
     pub screen: CensoredScreenStats,
 }
 
+/// How grouped inner-OOF folds were formed inside one outer training fold for
+/// `oof-auglag-b1` exact-row `sigma` calibration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct InnerOofGroupingInfo {
+    pub unit: String,
+    pub groups: usize,
+    pub folds: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+}
+
+/// One fold's summary for Area 4B-v2 `oof-auglag-b1`: exact-anchored `AugLag`
+/// on Block 1 features + study/lineage grouped inner-OOF exact-row `sigma` +
+/// breakpoint-guarded dual-head clamping (`0` clinical flips vs latent head).
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct OofAugLagB1Fold {
+    pub trees: usize,
+    pub candidates: usize,
+    pub feature_source: String,
+    pub w_exact: f64,
+    pub lambda_cens: f64,
+    pub val_censored_mae: f64,
+    pub sigma: f64,
+    pub oof_exact_rows: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oof_exact_nll: Option<f64>,
+    pub oof_grouping: InnerOofGroupingInfo,
+    pub l_plate: f64,
+    pub u_plate: f64,
+    pub test_nll_latent: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_nll_exact_latent: Option<f64>,
+    /// Number of test isolates where clamped point head disagrees with unclamped
+    /// latent head at the training clinical breakpoint (mathematically 0).
+    pub clinical_disagreements_vs_latent: usize,
+    pub holdout: HoldoutInfo,
+    pub screen: CensoredScreenStats,
+}
+
 /// One fold of a plan as the MIC arms see it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct FoldFit {
@@ -361,6 +412,8 @@ pub struct FoldFit {
     pub plate_clamped_sigma15_clip: Option<PlateClampedFold>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub censoradmet_auglag: Option<AugLagFold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oof_auglag_b1: Option<OofAugLagB1Fold>,
 }
 
 /// The ordered model in one fold.
@@ -433,6 +486,12 @@ pub struct TestedMic {
     /// Wave 9A exact-anchored augmented-Lagrangian censored MIC prediction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub censoradmet_auglag: Option<f64>,
+    /// Area 4B-v2 `oof-auglag-b1` breakpoint-guarded on-plate point dilution estimate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oof_auglag_b1: Option<f64>,
+    /// Area 4B-v2 `oof-auglag-b1` unclamped latent head (for interval NLL & clinical calls).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oof_auglag_b1_latent: Option<f64>,
 }
 
 /// The arms on one plan. Per-sample vectors are in sample order; None for a
@@ -456,6 +515,7 @@ pub struct PlanFit {
     pub tobit_re_unavailable: Option<String>,
     pub plate_clamped_sigma15_clip_unavailable: Option<String>,
     pub censoradmet_auglag_unavailable: Option<String>,
+    pub oof_auglag_b1_unavailable: Option<String>,
     /// Genomes with an MIC that the plan tests or trains, and exact ones.
     pub n_mic: usize,
     pub n_exact: usize,
@@ -476,6 +536,8 @@ pub struct PlanFit {
     pub plate_clamped_sigma15_clip: Vec<Option<f64>>,
     pub plate_clamped_sigma15_latent: Vec<Option<f64>>,
     pub censoradmet_auglag: Vec<Option<f64>>,
+    pub oof_auglag_b1: Vec<Option<f64>>,
+    pub oof_auglag_b1_latent: Vec<Option<f64>>,
 }
 
 impl PlanFit {
@@ -504,6 +566,8 @@ impl PlanFit {
                     plate_clamped_sigma15_clip: self.plate_clamped_sigma15_clip[i],
                     plate_clamped_sigma15_latent: self.plate_clamped_sigma15_latent[i],
                     censoradmet_auglag: self.censoradmet_auglag[i],
+                    oof_auglag_b1: self.oof_auglag_b1[i],
+                    oof_auglag_b1_latent: self.oof_auglag_b1_latent[i],
                 })
             })
             .collect()
@@ -565,6 +629,7 @@ pub fn refused(why: String, arms: &[Arm], mic: &[Option<Mic>], roles: &[Role]) -
         tobit_re_unavailable: None,
         plate_clamped_sigma15_clip_unavailable: None,
         censoradmet_auglag_unavailable: None,
+        oof_auglag_b1_unavailable: None,
         n_mic: (0..n).filter(used).count(),
         n_exact: (0..n)
             .filter(used)
@@ -587,6 +652,8 @@ pub fn refused(why: String, arms: &[Arm], mic: &[Option<Mic>], roles: &[Role]) -
         plate_clamped_sigma15_clip: vec![None; n],
         plate_clamped_sigma15_latent: vec![None; n],
         censoradmet_auglag: vec![None; n],
+        oof_auglag_b1: vec![None; n],
+        oof_auglag_b1_latent: vec![None; n],
     }
 }
 
@@ -869,6 +936,211 @@ pub fn mic_grouped_holdout(
     Ok((fit_m, val, info))
 }
 
+fn partition_cc_into_k_folds(
+    train: &Bits,
+    y: &Bits,
+    cc_groups: &[u32],
+    k: usize,
+    seed: u64,
+) -> Vec<Bits> {
+    let n = train.len();
+    let raw = training_folds(y, train, Some(cc_groups), k, seed);
+    let from_tf: Vec<Bits> = fold_masks(&raw, k)
+        .into_iter()
+        .map(|(_, val)| val.and(train))
+        .filter(|val| val.count() > 0)
+        .collect();
+    let covered: u32 = from_tf.iter().map(Bits::count).sum();
+    let intact = from_tf.len() >= 2 && covered == train.count() && {
+        let mut seen = BTreeSet::new();
+        from_tf.iter().all(|val| {
+            let fold_comps: BTreeSet<u32> = val.iter_ones().map(|i| cc_groups[i]).collect();
+            let ok = fold_comps.is_disjoint(&seen);
+            seen.extend(fold_comps);
+            ok
+        })
+    };
+    if intact {
+        return from_tf;
+    }
+    let mut by_comp: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for i in train.iter_ones() {
+        by_comp.entry(cc_groups[i]).or_default().push(i);
+    }
+    let mut comps: Vec<(u32, Vec<usize>)> = by_comp.into_iter().collect();
+    comps.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+    let actual_k = k.min(comps.len()).max(1);
+    let mut bins: Vec<Vec<usize>> = vec![Vec::new(); actual_k];
+    for (_, members) in comps {
+        let dst = bins
+            .iter()
+            .enumerate()
+            .min_by_key(|&(idx, b)| (b.len(), idx))
+            .map(|(idx, _)| idx)
+            .unwrap();
+        bins[dst].extend(members);
+    }
+    bins.into_iter()
+        .filter(|b| !b.is_empty())
+        .map(|b| Bits::from_indices(n, b))
+        .collect()
+}
+
+/// Builds a copy-connected grouped inner-OOF partition of `train` into
+/// `2..=max_folds` disjoint non-empty folds for exact-row `sigma` calibration.
+///
+/// Follows the study -> lineage -> copy -> sample fallback ladder strictly on
+/// `train`:
+/// 1. When study/BioProject groups are provided (`grouping.primary_unit == "study"`)
+///    and form `>= 2` copy-connected groups on `train`, keeps every study whole;
+/// 2. When primary groups are singleton (or absent), falls back cleanly to
+///    copy-connected `lineage` groups (`grouping.lineages`), then copy-only
+///    groups, then sample-level folds.
+///
+/// Reads ONLY samples inside `train` (outer-label poisoning invariant).
+pub fn resolve_inner_oof_folds(
+    train: &Bits,
+    y: &Bits,
+    grouping: Option<&HoldoutGrouping<'_>>,
+    max_folds: usize,
+    seed: u64,
+) -> Result<(Vec<Bits>, InnerOofGroupingInfo), String> {
+    let n = train.len();
+    let n_train = train.count() as usize;
+    if n_train < 2 {
+        return Err(format!(
+            "fold's training genomes ({n_train}) cannot form grouped inner-OOF folds"
+        ));
+    }
+    let max_k = max_folds.max(2);
+    if let Some(g) = grouping {
+        let singletons: Vec<u32> = (0..n as u32).collect();
+        let tiers = [
+            (
+                Some(g.primary),
+                g.primary_unit,
+                g.primary_note.map(str::to_string),
+            ),
+            (
+                g.lineages.filter(|_| g.primary_unit != "lineage"),
+                "lineage",
+                Some("primary_single_group_fallback_lineage".into()),
+            ),
+            (
+                Some(singletons.as_slice()),
+                "copy",
+                Some("few_groups_fallback_copy_groups".into()),
+            ),
+        ];
+        for (base, unit, fallback) in tiers {
+            let Some(base) = base else { continue };
+            let cc = connected_components_on_mask(train, base, g.duplicates);
+            let n_groups = train
+                .iter_ones()
+                .map(|i| cc[i])
+                .collect::<BTreeSet<_>>()
+                .len();
+            if n_groups >= 2 {
+                let k = max_k.min(n_groups);
+                let folds = partition_cc_into_k_folds(train, y, &cc, k, seed);
+                if folds.len() >= 2 {
+                    let info = InnerOofGroupingInfo {
+                        unit: unit.to_string(),
+                        groups: n_groups,
+                        folds: folds.len(),
+                        fallback,
+                    };
+                    return Ok((folds, info));
+                }
+            }
+        }
+    }
+    let k = max_k.min(n_train);
+    let sample_ids: Vec<u32> = (0..n as u32).collect();
+    let folds = partition_cc_into_k_folds(train, y, &sample_ids, k, seed);
+    let fb = if grouping.is_some() {
+        "single_copy_group_fallback_sample_oof"
+    } else {
+        "no_grouping_provided_fallback_sample_oof"
+    };
+    let info = InnerOofGroupingInfo {
+        unit: "sample".to_string(),
+        groups: n_train,
+        folds: folds.len(),
+        fallback: Some(fb.into()),
+    };
+    Ok((folds, info))
+}
+
+/// Calibrates the Logistic predictive scale `sigma` for `Objective::AugLagCensored`
+/// strictly via grouped inner-OOF exact-row interval NLL inside `train`
+/// (NEVER in-sample, NEVER touching outer test labels/MICs).
+///
+/// Returns `(sigma, oof_exact_rows, oof_exact_nll, oof_pred, oof_grouping)`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn calibrate_auglag_inner_oof_sigma(
+    raw_x: &BitMatrix,
+    y: &Bits,
+    value: &[f64],
+    censor: &[Censor],
+    train: &Bits,
+    min_support: u32,
+    cfg: &EvalConfig,
+    grouping: Option<&HoldoutGrouping<'_>>,
+    params: &GbtParams,
+    w_exact: f64,
+    lambda_cens: f64,
+    seed: u64,
+) -> Result<(f64, usize, f64, Vec<f64>, InnerOofGroupingInfo), String> {
+    let (inner_folds, oof_grouping) =
+        resolve_inner_oof_folds(train, y, grouping, OOF_INNER_FOLDS, seed)?;
+    let min_comp = (2 * min_support as usize).max(2);
+    let mut oof_pred = vec![f64::NAN; raw_x.cols];
+    for (j, inner_val) in inner_folds.iter().enumerate() {
+        let inner_tr_all = train.and_not(inner_val);
+        if inner_tr_all.count() < 2 {
+            let base = gbt::auglag_censored_base(value, censor, w_exact, lambda_cens, &inner_tr_all);
+            for i in inner_val.iter_ones() {
+                oof_pred[i] = base;
+            }
+            continue;
+        }
+        let split_seed = seed.wrapping_add((j as u64 + 1).wrapping_mul(1009));
+        let (inner_fit, inner_es, _) =
+            mic_grouped_holdout(&inner_tr_all, y, grouping, 0.15, split_seed)?;
+        let cx_j = training_candidates(raw_x, &inner_fit, min_support).0;
+        let (feats_j, _) = screen_mic_censored(
+            &cx_j,
+            value,
+            censor,
+            &inner_fit,
+            cfg.screened_features,
+            min_comp,
+        );
+        let obj = Objective::AugLagCensored {
+            value,
+            censor,
+            w_exact,
+            lambda_cens,
+        };
+        let inner_params = GbtParams {
+            seed: params
+                .seed
+                .wrapping_add(500_009)
+                .wrapping_add((j as u64 + 1).wrapping_mul(997)),
+            ..*params
+        };
+        let m_j = gbt::fit(&cx_j, &obj, &inner_fit, &inner_es, &feats_j, &inner_params);
+        let pred_j = m_j.margin(&cx_j);
+        for i in inner_val.iter_ones() {
+            oof_pred[i] = pred_j[i];
+        }
+    }
+    let (sigma, oof_exact_rows, oof_exact_nll) =
+        gbt::calibrate_exact_row_sigma(&oof_pred, value, censor, train);
+    Ok((sigma, oof_exact_rows, oof_exact_nll, oof_pred, oof_grouping))
+}
+
 fn mean_interval_nll(
     pred: &[f64],
     value: &[f64],
@@ -882,6 +1154,23 @@ fn mean_interval_nll(
         count += 1;
     }
     if count == 0 { 0.0 } else { sum / count as f64 }
+}
+
+fn mean_exact_interval_nll(
+    pred: &[f64],
+    value: &[f64],
+    censor: &[Censor],
+    mask: &Bits,
+    sigma: f64,
+) -> Option<f64> {
+    let (mut sum, mut count) = (0.0, 0usize);
+    for i in mask.iter_ones() {
+        if censor[i] == Censor::Exact {
+            sum += gbt::aft_interval_nll(pred[i], value[i], Censor::Exact, sigma);
+            count += 1;
+        }
+    }
+    (count > 0).then(|| sum / count as f64)
 }
 
 struct FoldCtx<'a> {
@@ -911,6 +1200,7 @@ struct GroupedWant {
     tobit_re: bool,
     plate_clamped_sigma15_clip: bool,
     censoradmet_auglag: bool,
+    oof_auglag_b1: bool,
 }
 
 impl GroupedWant {
@@ -926,6 +1216,7 @@ impl GroupedWant {
             || self.tobit_re
             || self.plate_clamped_sigma15_clip
             || self.censoradmet_auglag
+            || self.oof_auglag_b1
     }
 }
 
@@ -1072,7 +1363,10 @@ impl FoldCtx<'_> {
                     out.plate_clamped_sigma15_clip_unavailable = Some(msg.clone());
                 }
                 if want.censoradmet_auglag {
-                    out.censoradmet_auglag_unavailable = Some(msg);
+                    out.censoradmet_auglag_unavailable = Some(msg.clone());
+                }
+                if want.oof_auglag_b1 {
+                    out.oof_auglag_b1_unavailable = Some(msg);
                 }
                 return;
             }
@@ -1080,10 +1374,10 @@ impl FoldCtx<'_> {
         let min_comp = (2 * self.min_support as usize).max(2);
         let tobit_re_uses_amr = want.tobit_re && self.program_x.is_some();
         let tobit_re_uses_k31 = want.tobit_re && self.program_x.is_none();
-        let wave9a_uses_amr = (want.plate_clamped_sigma15_clip || want.censoradmet_auglag)
-            && self.program_x.is_some();
-        let wave9a_uses_k31 = (want.plate_clamped_sigma15_clip || want.censoradmet_auglag)
-            && self.program_x.is_none();
+        let wave9a_or_v2 =
+            want.plate_clamped_sigma15_clip || want.censoradmet_auglag || want.oof_auglag_b1;
+        let wave9a_uses_amr = wave9a_or_v2 && self.program_x.is_some();
+        let wave9a_uses_k31 = wave9a_or_v2 && self.program_x.is_none();
         // Split BEFORE screening: candidates and feature screening read strictly `fit_m`.
         let fit_cx = (want.grouped_holdout
             || want.censored_screen
@@ -1733,8 +2027,9 @@ impl FoldCtx<'_> {
                 }
             }
         }
-        // Wave 9A opt-in arms: Dual-Head `plate-clamped-sigma15-clip` & `censoradmet-auglag`.
-        if want.plate_clamped_sigma15_clip || want.censoradmet_auglag {
+        // Wave 9A & Area 4B-v2 opt-in arms: Dual-Head `plate-clamped-sigma15-clip`,
+        // `censoradmet-auglag`, and `oof-auglag-b1`.
+        if wave9a_or_v2 {
             let (src_cx, src_feats, src_screen_stats) = if wave9a_uses_amr {
                 let cx = amr_cx_opt.as_ref().unwrap();
                 let (fs, st) = amr_screen.as_ref().unwrap();
@@ -1807,7 +2102,7 @@ impl FoldCtx<'_> {
                     }
                 }
             }
-            if want.censoradmet_auglag {
+            if want.censoradmet_auglag || want.oof_auglag_b1 {
                 let censored_mae = |pred: &[f64], mask: &Bits| -> f64 {
                     let (mut sum, mut count) = (0.0, 0usize);
                     for i in mask.iter_ones() {
@@ -1840,24 +2135,129 @@ impl FoldCtx<'_> {
                         best_al = Some((lambda_cens, val_cmae, m.trees.len(), pred));
                     }
                 }
-                match best_al {
-                    Some((lambda_cens, val_censored_mae, trees, pred)) => {
-                        fold.censoradmet_auglag = Some(AugLagFold {
-                            trees,
-                            candidates: src_cx.rows,
-                            w_exact: gbt::AUGLAG_W_EXACT,
-                            lambda_cens,
-                            val_censored_mae,
-                            holdout: holdout_info,
-                            screen: src_screen_stats,
-                        });
-                        test.iter_ones()
-                            .for_each(|i| out.censoradmet_auglag[i] = Some(pred[i]));
+                if want.censoradmet_auglag {
+                    match &best_al {
+                        Some((lambda_cens, val_censored_mae, trees, pred)) => {
+                            fold.censoradmet_auglag = Some(AugLagFold {
+                                trees: *trees,
+                                candidates: src_cx.rows,
+                                w_exact: gbt::AUGLAG_W_EXACT,
+                                lambda_cens: *lambda_cens,
+                                val_censored_mae: *val_censored_mae,
+                                holdout: holdout_info.clone(),
+                                screen: src_screen_stats.clone(),
+                            });
+                            test.iter_ones()
+                                .for_each(|i| out.censoradmet_auglag[i] = Some(pred[i]));
+                        }
+                        None => {
+                            out.censoradmet_auglag_unavailable = Some(format!(
+                                "fold {f}'s censoradmet-auglag fits produced no finite validation error"
+                            ));
+                        }
                     }
-                    None => {
-                        out.censoradmet_auglag_unavailable = Some(format!(
-                            "fold {f}'s censoradmet-auglag fits produced no finite validation error"
-                        ));
+                }
+                if want.oof_auglag_b1 {
+                    match best_al {
+                        Some((lambda_cens, val_censored_mae, trees, pred_latent)) => {
+                            let raw_x = self.program_x.unwrap_or(self.x);
+                            let feature_source = if self.program_x.is_some() {
+                                "block1_program"
+                            } else {
+                                "k31_fallback"
+                            };
+                            let oof_seed = self
+                                .cfg
+                                .seed
+                                .wrapping_add(f as u64)
+                                .wrapping_add(70_003);
+                            match calibrate_auglag_inner_oof_sigma(
+                                raw_x,
+                                self.y,
+                                self.value,
+                                self.censor,
+                                train,
+                                self.min_support,
+                                self.cfg,
+                                self.grouping,
+                                p,
+                                gbt::AUGLAG_W_EXACT,
+                                lambda_cens,
+                                oof_seed,
+                            ) {
+                                Ok((sigma, oof_exact_rows, oof_exact_nll, _, oof_grouping)) => {
+                                    let bounds = gbt::compute_guarded_plate_bounds(
+                                        self.value,
+                                        self.censor,
+                                        train,
+                                        fold.breakpoint.map(|b| b.r_above),
+                                    );
+                                    let test_nll_latent = mean_interval_nll(
+                                        &pred_latent,
+                                        self.value,
+                                        self.censor,
+                                        test,
+                                        sigma,
+                                    );
+                                    let test_nll_exact_latent = mean_exact_interval_nll(
+                                        &pred_latent,
+                                        self.value,
+                                        self.censor,
+                                        test,
+                                        sigma,
+                                    );
+                                    if !test_nll_latent.is_finite() || !sigma.is_finite() {
+                                        out.oof_auglag_b1_unavailable = Some(format!(
+                                            "fold {f}'s oof-auglag-b1 fit produced a non-finite sigma or test interval NLL"
+                                        ));
+                                    } else {
+                                        let mut disagreements = 0usize;
+                                        for i in test.iter_ones() {
+                                            let dh = bounds.dual_head_predict(pred_latent[i], sigma);
+                                            if let Some(bp) = fold.breakpoint
+                                                && dh.clinical_resistant(bp.r_above)
+                                                    != dh.clamped_clinical_resistant(bp.r_above)
+                                            {
+                                                disagreements += 1;
+                                            }
+                                            out.oof_auglag_b1_latent[i] = Some(dh.mu_latent);
+                                            out.oof_auglag_b1[i] = Some(dh.mu_point_clamped);
+                                        }
+                                        fold.oof_auglag_b1 = Some(OofAugLagB1Fold {
+                                            trees,
+                                            candidates: src_cx.rows,
+                                            feature_source: feature_source.to_string(),
+                                            w_exact: gbt::AUGLAG_W_EXACT,
+                                            lambda_cens,
+                                            val_censored_mae,
+                                            sigma,
+                                            oof_exact_rows,
+                                            oof_exact_nll: oof_exact_nll
+                                                .is_finite()
+                                                .then_some(oof_exact_nll),
+                                            oof_grouping,
+                                            l_plate: bounds.l_plate,
+                                            u_plate: bounds.u_plate,
+                                            test_nll_latent,
+                                            test_nll_exact_latent,
+                                            clinical_disagreements_vs_latent: disagreements,
+                                            holdout: holdout_info,
+                                            screen: src_screen_stats,
+                                        });
+                                    }
+                                }
+                                Err(why) => {
+                                    out.oof_auglag_b1_unavailable = Some(format!(
+                                        "fold {f}'s oof-auglag-b1 inner-OOF calibration failed: {why}"
+                                    ));
+                                }
+                            }
+                        }
+                        None => {
+                            out.oof_auglag_b1_unavailable = Some(format!(
+                                "fold {f}'s oof-auglag-b1 fits produced no finite validation error"
+                            ));
+                        }
                     }
                 }
             }
@@ -2003,6 +2403,7 @@ pub fn fit_plan_with_options(
         tobit_re_unavailable: None,
         plate_clamped_sigma15_clip_unavailable: None,
         censoradmet_auglag_unavailable: None,
+        oof_auglag_b1_unavailable: None,
         n_mic,
         n_exact,
         folds: Vec::new(),
@@ -2022,6 +2423,8 @@ pub fn fit_plan_with_options(
         plate_clamped_sigma15_clip: vec![None; n],
         plate_clamped_sigma15_latent: vec![None; n],
         censoradmet_auglag: vec![None; n],
+        oof_auglag_b1: vec![None; n],
+        oof_auglag_b1_latent: vec![None; n],
     };
     if n_mic < MIN_MIC || n_exact < MIN_EXACT {
         out.unavailable = Some(format!(
@@ -2156,6 +2559,7 @@ pub fn fit_plan_with_options(
                     Arm::CensorAdmetAugLag,
                     &mut out.censoradmet_auglag_unavailable,
                 ),
+                (Arm::OofAugLagB1, &mut out.oof_auglag_b1_unavailable),
             ] {
                 if arms.contains(&arm) {
                     slot.get_or_insert_with(|| why.clone());
@@ -2215,6 +2619,8 @@ pub fn fit_plan_with_options(
                 && out.plate_clamped_sigma15_clip_unavailable.is_none(),
             censoradmet_auglag: arms.contains(&Arm::CensorAdmetAugLag)
                 && out.censoradmet_auglag_unavailable.is_none(),
+            oof_auglag_b1: arms.contains(&Arm::OofAugLagB1)
+                && out.oof_auglag_b1_unavailable.is_none(),
         };
         if want.any() {
             ctx.fit_grouped_arms(&train, &test, f, &gbt_params, want, &mut fold, &mut out);
@@ -2271,6 +2677,11 @@ pub fn fit_plan_with_options(
             &mut out.censoradmet_auglag_unavailable,
             &mut out.censoradmet_auglag,
         ),
+        (
+            Arm::OofAugLagB1,
+            &mut out.oof_auglag_b1_unavailable,
+            &mut out.oof_auglag_b1,
+        ),
     ] {
         if arms.contains(&arm)
             && slot.is_none()
@@ -2300,6 +2711,19 @@ pub fn fit_plan_with_options(
         out.plate_clamped_sigma15_latent
             .iter_mut()
             .for_each(|p| *p = None);
+    }
+    if arms.contains(&Arm::OofAugLagB1)
+        && out.oof_auglag_b1_unavailable.is_none()
+        && tested
+            .iter()
+            .any(|&i| !out.oof_auglag_b1_latent[i].is_some_and(f64::is_finite))
+    {
+        out.oof_auglag_b1_unavailable =
+            Some("a latent prediction is not a finite number".into());
+        out.oof_auglag_b1.iter_mut().for_each(|p| *p = None);
+    }
+    if out.oof_auglag_b1_unavailable.is_some() {
+        out.oof_auglag_b1_latent.iter_mut().for_each(|p| *p = None);
     }
     if tested.is_empty() {
         out.unavailable = Some("the plan tests no genome with an MIC".into());
@@ -5071,6 +5495,8 @@ mod tests {
             "plate_clamped_sigma15_clip",
             "plate_clamped_sigma15_latent",
             "censoradmet_auglag",
+            "oof_auglag_b1",
+            "oof_auglag_b1_latent",
         ] {
             assert!(!fold_json.contains(key), "legacy fold JSON leaked {key}");
             assert!(
@@ -5078,5 +5504,314 @@ mod tests {
                 "legacy tested JSON leaked {key}"
             );
         }
+    }
+
+    #[test]
+    fn oof_auglag_b1_study_and_lineage_grouped_sigma_prevents_insample_underdispersion_and_poisoning()
+    {
+        // Synthetic 180-sample cohort across 6 studies and 18 lineages with mixed exact,
+        // left-censored, and right-censored MICs. Features 0..2 are causal; features 2..20
+        // are random/study-confounded noise features that a GBT overfits in-sample.
+        // Crucially, each study carries an unmodeled +/- 1 dilution plate shift and random
+        // residual noise, so in-sample residuals are artificially compressed whereas grouped
+        // inner-OOF exact-row sigma captures true out-of-group dispersion.
+        let n = 180usize;
+        let mut rng = ChaCha8Rng::seed_from_u64(20261219);
+        let studies: Vec<u32> = (0..n).map(|i| (i / 30) as u32).collect();
+        let lineages: Vec<u32> = (0..n).map(|i| (i / 10) as u32).collect();
+        // Outer fold 0 tests study 0 (first 30 genomes); studies 1..6 (150 genomes) train.
+        let roles: Vec<Role> = (0..n)
+            .map(|i| {
+                if studies[i] == 0 {
+                    Role::Test(0)
+                } else {
+                    Role::Train
+                }
+            })
+            .collect();
+
+        let mut rows: Vec<Vec<bool>> = Vec::with_capacity(20);
+        // Causal features 0 and 1.
+        rows.push((0..n).map(|_| rng.random_bool(0.45)).collect());
+        rows.push((0..n).map(|_| rng.random_bool(0.35)).collect());
+        // 6 study-indicator-like features + 12 lineage/random noise features that enable in-sample overfitting.
+        for s in 0..6u32 {
+            rows.push(
+                (0..n)
+                    .map(|i| (studies[i] == s) ^ rng.random_bool(0.05))
+                    .collect(),
+            );
+        }
+        for _ in 0..12 {
+            rows.push((0..n).map(|_| rng.random_bool(0.30)).collect());
+        }
+        let mut x = BitMatrix::with_cols(n);
+        for r in &rows {
+            x.push_row(Bits::from_indices(n, (0..n).filter(|&i| r[i])).words());
+        }
+
+        let study_shift = [-1, 1, -2, 2, -1, 1];
+        let mut mics = Vec::with_capacity(n);
+        let mut y_idx = Vec::new();
+        for i in 0..n {
+            let s = studies[i] as usize;
+            let base = -1
+                + 2 * i32::from(rows[0][i])
+                + 2 * i32::from(rows[1][i])
+                + study_shift[s]
+                + rng.random_range(-1..=1);
+            let (log2, censor) = if i % 7 == 0 && base <= -1 {
+                (-1, Censor::AtMost)
+            } else if i % 7 == 1 && base >= 3 {
+                (3, Censor::Above)
+            } else {
+                (base, Censor::Exact)
+            };
+            let res = step(Mic { log2, censor }) > 1;
+            mics.push(Some(Mic { log2, censor }));
+            if res {
+                y_idx.push(i);
+            }
+        }
+        let y = Bits::from_indices(n, y_idx);
+        let cfg = EvalConfig {
+            seed: 42,
+            gbt: GbtParams {
+                rounds: 80,
+                max_depth: 4,
+                min_child_weight: 1.0,
+                colsample: 1.0,
+                patience: 25,
+                ..Default::default()
+            },
+            screened_features: 20,
+            ..Default::default()
+        };
+        let train = Bits::from_indices(n, (0..n).filter(|&i| roles[i] == Role::Train));
+        let value: Vec<f64> = mics.iter().map(|m| m.unwrap().log2 as f64).collect();
+        let censor: Vec<Censor> = mics.iter().map(|m| m.unwrap().censor).collect();
+
+        // 1. Study-grouped inner-OOF keeps every study intact and prevents in-sample under-dispersion.
+        let study_grouping = HoldoutGrouping {
+            primary: &studies,
+            primary_unit: "study",
+            primary_note: None,
+            lineages: Some(&lineages),
+            duplicates: &[],
+        };
+        let (inner_study_folds, inner_study_info) =
+            resolve_inner_oof_folds(&train, &y, Some(&study_grouping), OOF_INNER_FOLDS, 123)
+                .unwrap();
+        assert_eq!(inner_study_info.unit, "study");
+        assert_eq!(inner_study_info.groups, 5);
+        assert_eq!(inner_study_info.folds, 5);
+        assert_eq!(inner_study_info.fallback, None);
+        let mut seen_studies = BTreeSet::new();
+        for fmask in &inner_study_folds {
+            let fold_studies: BTreeSet<u32> = fmask.iter_ones().map(|i| studies[i]).collect();
+            assert!(
+                fold_studies.is_disjoint(&seen_studies),
+                "study split across inner-OOF folds"
+            );
+            seen_studies.extend(fold_studies);
+        }
+
+        let fit_study = fit_plan_with_options(
+            &x,
+            &y,
+            &mics,
+            &roles,
+            1,
+            3,
+            &cfg,
+            &[Arm::OofAugLagB1],
+            Some(&study_grouping),
+            Some(&x),
+            None,
+        );
+        assert_eq!(fit_study.oof_auglag_b1_unavailable, None);
+        let f_study = fit_study.folds[0]
+            .oof_auglag_b1
+            .as_ref()
+            .expect("oof_auglag_b1 study fold present");
+        assert_eq!(f_study.feature_source, "block1_program");
+        assert_eq!(f_study.oof_grouping.unit, "study");
+        assert_eq!(f_study.oof_grouping.fallback, None);
+        assert_eq!(f_study.clinical_disagreements_vs_latent, 0);
+        assert!(f_study.oof_exact_rows > 0);
+        assert!(f_study.sigma.is_finite() && f_study.sigma > 0.0);
+        assert!(f_study.test_nll_latent.is_finite());
+        assert!(f_study.test_nll_exact_latent.is_some_and(f64::is_finite));
+
+        // Compute in-sample sigma of the exact same AugLag model fitted on `train` (using fit_m/val).
+        let (fit_m, val, _) =
+            mic_grouped_holdout(&train, &y, Some(&study_grouping), 0.15, cfg.seed).unwrap();
+        let cx_all = training_candidates(&x, &fit_m, 3).0;
+        let feats_all: Vec<u32> = (0..cx_all.rows as u32).collect();
+        let gbt_params = GbtParams {
+            seed: draw_seed(&cfg),
+            tie: cfg.tie_rule,
+            ..cfg.gbt
+        };
+        let insample_model = gbt::fit(
+            &cx_all,
+            &Objective::AugLagCensored {
+                value: &value,
+                censor: &censor,
+                w_exact: gbt::AUGLAG_W_EXACT,
+                lambda_cens: f_study.lambda_cens,
+            },
+            &fit_m,
+            &val,
+            &feats_all,
+            &gbt_params,
+        );
+        let insample_pred = insample_model.margin(&cx_all);
+        let (sigma_insample, _, _) =
+            gbt::calibrate_exact_row_sigma(&insample_pred, &value, &censor, &fit_m);
+        assert!(
+            f_study.sigma > sigma_insample,
+            "study-grouped inner-OOF sigma ({}) must strictly exceed in-sample sigma ({}) to prevent under-dispersion",
+            f_study.sigma,
+            sigma_insample
+        );
+
+        // Verify dual-head clamping bounds and 0 clinical flips on every test isolate.
+        let bp = fit_study.folds[0].breakpoint.unwrap();
+        for (i, &role) in roles.iter().enumerate() {
+            if role == Role::Test(0) {
+                let lat = fit_study.oof_auglag_b1_latent[i].unwrap();
+                let clp = fit_study.oof_auglag_b1[i].unwrap();
+                assert!(clp >= f_study.l_plate && clp <= f_study.u_plate);
+                assert_eq!(lat > bp.r_above as f64 + 0.5, clp > bp.r_above as f64 + 0.5);
+            }
+        }
+
+        // 2. Singleton study falls back cleanly to lineage-grouped inner-OOF, and also exceeds in-sample sigma.
+        let one_study = vec![0u32; n];
+        let singleton_study_grouping = HoldoutGrouping {
+            primary: &one_study,
+            primary_unit: "study",
+            primary_note: None,
+            lineages: Some(&lineages),
+            duplicates: &[],
+        };
+        let fit_lin_fb = fit_plan_with_options(
+            &x,
+            &y,
+            &mics,
+            &roles,
+            1,
+            3,
+            &cfg,
+            &[Arm::OofAugLagB1],
+            Some(&singleton_study_grouping),
+            Some(&x),
+            None,
+        );
+        assert_eq!(fit_lin_fb.oof_auglag_b1_unavailable, None);
+        let f_lin_fb = fit_lin_fb.folds[0].oof_auglag_b1.as_ref().unwrap();
+        assert_eq!(f_lin_fb.oof_grouping.unit, "lineage");
+        assert_eq!(
+            f_lin_fb.oof_grouping.fallback.as_deref(),
+            Some("primary_single_group_fallback_lineage")
+        );
+        assert_eq!(f_lin_fb.clinical_disagreements_vs_latent, 0);
+        assert!(
+            f_lin_fb.sigma > sigma_insample,
+            "lineage-fallback inner-OOF sigma ({}) must exceed in-sample sigma ({})",
+            f_lin_fb.sigma,
+            sigma_insample
+        );
+
+        // Direct lineage-grouped run (study absent).
+        let lin_grouping = HoldoutGrouping {
+            primary: &lineages,
+            primary_unit: "lineage",
+            primary_note: None,
+            lineages: None,
+            duplicates: &[],
+        };
+        let fit_lin = fit_plan_with_options(
+            &x,
+            &y,
+            &mics,
+            &roles,
+            1,
+            3,
+            &cfg,
+            &[Arm::OofAugLagB1],
+            Some(&lin_grouping),
+            Some(&x),
+            None,
+        );
+        assert_eq!(fit_lin.oof_auglag_b1_unavailable, None);
+        let f_lin = fit_lin.folds[0].oof_auglag_b1.as_ref().unwrap();
+        assert_eq!(f_lin.oof_grouping.unit, "lineage");
+        assert_eq!(f_lin.oof_grouping.fallback, None);
+        assert_eq!(f_lin.clinical_disagreements_vs_latent, 0);
+        assert!(
+            f_lin.sigma > sigma_insample,
+            "direct lineage-grouped inner-OOF sigma ({}) must exceed in-sample sigma ({})",
+            f_lin.sigma,
+            sigma_insample
+        );
+
+        // 3. Bit-for-bit outer-label poisoning invariance (`max_abs_diff == 0.0`).
+        let mut mics_poison = mics.clone();
+        let mut y_poison_idx = Vec::new();
+        for i in 0..n {
+            if roles[i] == Role::Test(0) {
+                mics_poison[i] = Some(Mic {
+                    log2: 999,
+                    censor: Censor::Above,
+                });
+                if !y.contains(i) {
+                    y_poison_idx.push(i);
+                }
+            } else if y.contains(i) {
+                y_poison_idx.push(i);
+            }
+        }
+        let y_poison = Bits::from_indices(n, y_poison_idx);
+        let fit_study_poison = fit_plan_with_options(
+            &x,
+            &y_poison,
+            &mics_poison,
+            &roles,
+            1,
+            3,
+            &cfg,
+            &[Arm::OofAugLagB1],
+            Some(&study_grouping),
+            Some(&x),
+            None,
+        );
+        assert_eq!(fit_study.oof_auglag_b1, fit_study_poison.oof_auglag_b1);
+        assert_eq!(
+            fit_study.oof_auglag_b1_latent,
+            fit_study_poison.oof_auglag_b1_latent
+        );
+        let mut max_abs_diff = 0.0f64;
+        for (i, &role) in roles.iter().enumerate() {
+            if role == Role::Test(0) {
+                let d1 = (fit_study.oof_auglag_b1[i].unwrap()
+                    - fit_study_poison.oof_auglag_b1[i].unwrap())
+                .abs();
+                let d2 = (fit_study.oof_auglag_b1_latent[i].unwrap()
+                    - fit_study_poison.oof_auglag_b1_latent[i].unwrap())
+                .abs();
+                max_abs_diff = max_abs_diff.max(d1).max(d2);
+            }
+        }
+        assert_eq!(max_abs_diff, 0.0);
+        let f_study_p = fit_study_poison.folds[0].oof_auglag_b1.as_ref().unwrap();
+        assert_eq!(f_study.sigma.to_bits(), f_study_p.sigma.to_bits());
+        assert_eq!(f_study.lambda_cens, f_study_p.lambda_cens);
+        assert_eq!(f_study.l_plate.to_bits(), f_study_p.l_plate.to_bits());
+        assert_eq!(f_study.u_plate.to_bits(), f_study_p.u_plate.to_bits());
+        assert_eq!(f_study.oof_exact_rows, f_study_p.oof_exact_rows);
+        assert_eq!(f_study.oof_exact_nll, f_study_p.oof_exact_nll);
+        assert_eq!(f_study.oof_grouping, f_study_p.oof_grouping);
     }
 }
