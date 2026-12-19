@@ -748,7 +748,7 @@ def apply_locked_payoff(
     if n_classes == 2:
         # Deterministic boundary tie-break matching `p >= threshold` when `M = diag(t, 1 - t)`.
         return (scores[:, 1] >= scores[:, 0] - 1e-15).astype(np.int8)
-    return np.argmax(scores, axis=1).astype(np.int8)
+    return np.argmax(scores, axis=1).astype(np.int64)
 
 
 class CalibratedProbCombiner:

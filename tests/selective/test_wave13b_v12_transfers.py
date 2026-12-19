@@ -440,6 +440,14 @@ class TestZeroCloneQuotaAndLockedPayoff(unittest.TestCase):
         with self.assertRaises(ValueError):
             CalibratedProbCombiner(min_l1_dedup=-0.1)
 
+        # Multiclass indices > 127 must remain exact integer indices without int8 wrap.
+        p_129 = np.zeros((2, 129), dtype=np.float64)
+        p_129[0, 128] = 1.0
+        p_129[1, 0] = 1.0
+        pred_129 = apply_locked_payoff(p_129, np.eye(129, dtype=np.float64))
+        self.assertEqual(pred_129.dtype, np.int64)
+        self.assertEqual(pred_129.tolist(), [128, 0])
+
     def test_pure_numpy_module_has_zero_scipy_dependency(self):
         source = (REPO / "scripts" / "selective" / "prob_combiner.py").read_text(encoding="utf-8")
         self.assertNotIn("import scipy", source)
