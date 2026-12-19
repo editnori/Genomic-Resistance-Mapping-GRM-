@@ -1,38 +1,50 @@
-"""Wave 12B Track 3 (`M04-D` & `B13`): Strictly fold-isolated Calibrated
-Probability Pooling (Fisher-Rao L2 & Pseudo-Huber Logit) with OOF Bayes
-Thresholding.
+"""Fold-isolated Calibrated Probability Pooling (Fisher-Rao and Pseudo-Huber
+Logit) with Zero-Clone Archetype-Quota View Selection, OOF Bayes Thresholding,
+and Inner-OOF Locked Asymmetric Clinical Payoff Matrices.
 
 Methods
 =======
-- `pool_fisher_rao_l2` (`M04-D`): Maps each base model's probability `p in (0, 1)`
-  onto the Fisher-Rao / Hellinger sphere `theta = arcsin(sqrt(clip(p, eps, 1-eps)))`,
+- `pool_fisher_rao_l2`: Maps each base model's probability `p in (0, 1)` onto
+  the Fisher-Rao / Hellinger sphere `theta = arcsin(sqrt(clip(p, eps, 1-eps)))`,
   computes the convex weighted mean `theta_bar = sum_m w_m * theta_m`, and maps
   back via `sin(theta_bar)^2`. Preserves exact complement symmetry
   `pool(1 - p) == 1 - pool(p)`, idempotence `pool([p, ..., p]) == p`, and
   strict `[0, 1]` bounds.
-- `pool_pseudo_huber_logit` (`B13`): Robust Pseudo-Huber M-estimator in log-odds
-  space solved via vectorized iteratively reweighted least squares (IRLS) with
+- `pool_pseudo_huber_logit`: Robust Pseudo-Huber M-estimator in log-odds space
+  solved via vectorized iteratively reweighted least squares (IRLS) with
   weights `w_m / sqrt(1 + ((z_m - z_hat) / delta)^2)`, then mapped back via
   `sigmoid(z_hat)`. Bounds the influence of extreme outlier models while
   preserving symmetry and idempotence.
+- `deduplicate_and_quota_views`: Strictly fold-isolated inner-OOF L1 clone
+  deduplication (`mean |p_a - p_b| < min_l1_dedup`) and per-archetype diversity
+  quota (`max_per_family`) ranked by inner-OOF log-loss, preventing duplicate
+  or correlated same-family variants from dominating pooled probabilities.
 - `calibrate_oof_threshold`: Strictly fold-isolated OOF threshold calibration
   (NEVER hardcoded `0.5`) supporting `"balanced_accuracy"`, `"bayes_cost"`,
   and `"balanced_bayes_cost"` with deterministic midpoint tie-breaking that
   provably guarantees monotonically non-increasing thresholds as
   `vme_cost / me_cost` increases.
+- `fit_locked_asymmetric_payoff` & `apply_locked_payoff`: Fits a frozen linear
+  payoff matrix strictly on inner-OOF probabilities and labels (supporting
+  prevalence-normalized empirical/analytic asymmetric clinical cost ratios and
+  expected-MCC payoff), then applies `P @ M` unchanged to outer test rows with
+  zero transductive test-batch drift.
 - `CalibratedProbCombiner`: End-to-end fold-isolated combiner fitting optional
-  OOF log-loss model weights and OOF decision threshold strictly on training
-  OOF predictions `(oof_probs_matrix, y_train)`.
+  zero-clone/archetype-quota selection, OOF log-loss model weights, and either
+  an OOF decision threshold or a locked asymmetric clinical payoff matrix
+  strictly on training OOF predictions `(oof_probs_matrix, y_train)`.
 
-Zero-ID hygiene: never stores or emits sample, record, or accession IDs.
+Pure NumPy (zero SciPy dependency). Zero-ID hygiene: never stores or emits
+sample, record, or accession IDs.
 """
 
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import json
 import math
-from typing import Any, Dict, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -40,9 +52,17 @@ PROB_COMBINER_SCHEMA = "grm-prob-combiner-v1"
 DEFAULT_EPS = 1e-6
 DEFAULT_HUBER_DELTA = 1.5
 DEFAULT_HUBER_N_ITER = 15
+DEFAULT_MIN_L1_DEDUP = 2e-3
 VALID_POOLING_METHODS: Tuple[str, ...] = ("fisher_rao_l2", "pseudo_huber_logit", "linear_mean")
 VALID_WEIGHTING_MODES: Tuple[str, ...] = ("equal", "oof_log_loss", "fixed")
 VALID_THRESHOLD_MODES: Tuple[str, ...] = ("balanced_accuracy", "bayes_cost", "balanced_bayes_cost")
+VALID_PAYOFF_MODES: Tuple[str, ...] = (
+    "balanced_bayes_cost",
+    "analytic_balanced",
+    "bayes_cost",
+    "analytic_bayes",
+    "emcc",
+)
 
 
 def _sigmoid(z: np.ndarray) -> np.ndarray:
@@ -398,11 +418,346 @@ def _binary_log_loss_per_model(
     return np.mean(losses, axis=0)
 
 
-class CalibratedProbCombiner:
-    """Fold-isolated multi-model probability combiner with OOF weight & threshold calibration.
+def deduplicate_and_quota_views(
+    oof_probs_matrix: Union[np.ndarray, Sequence[Any]],
+    y_train: Union[np.ndarray, Sequence[int]],
+    *,
+    families: Optional[Sequence[str]] = None,
+    min_l1_dedup: float = DEFAULT_MIN_L1_DEDUP,
+    max_per_family: Optional[int] = None,
+    top_k: Optional[int] = None,
+    eps: float = DEFAULT_EPS,
+) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """Strictly inner-OOF L1 clone deduplication and per-archetype diversity quota.
 
-    Fits optional OOF log-loss model weights and the OOF decision threshold strictly
-    on `(oof_probs_matrix, y_train)` with zero reads from any outer test fold.
+    Ranks candidate views by lowest inner-OOF binary log-loss (deterministic tie-break
+    by column index) and greedily admits view `j` iff:
+    1. `mean(|oof[:, j] - oof[:, k]|) >= min_l1_dedup` for every already-selected `k`,
+    2. `family_counts[family[j]] < max_per_family` (when `max_per_family` is set),
+    3. Fewer than `top_k` views have been admitted (when `top_k` is set).
+
+    Never reads outer test probabilities or labels. Zero-ID safe.
+    """
+    if not math.isfinite(eps) or not (0.0 < float(eps) < 0.5):
+        raise ValueError(f"eps must lie in (0, 0.5), got {eps}")
+    if not math.isfinite(min_l1_dedup) or float(min_l1_dedup) < 0.0:
+        raise ValueError(f"min_l1_dedup must be finite and >= 0, got {min_l1_dedup}")
+    if max_per_family is not None and (isinstance(max_per_family, bool) or int(max_per_family) < 1):
+        raise ValueError(f"max_per_family must be an integer >= 1, got {max_per_family}")
+    if top_k is not None and (isinstance(top_k, bool) or int(top_k) < 1):
+        raise ValueError(f"top_k must be an integer >= 1, got {top_k}")
+
+    arr = np.asarray(oof_probs_matrix, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
+        raise ValueError(
+            f"oof_probs_matrix must be non-empty 2D array (n_train, n_models), got shape {arr.shape}"
+        )
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("oof_probs_matrix must contain only finite values")
+
+    y_raw = np.asarray(y_train, dtype=np.float64).ravel()
+    if y_raw.size != arr.shape[0]:
+        raise ValueError(
+            f"y_train length ({y_raw.size}) does not match oof_probs_matrix rows ({arr.shape[0]})"
+        )
+    if not np.all(np.isfinite(y_raw)):
+        raise ValueError("y_train must contain only finite values")
+    y_bin = (y_raw > 0.5).astype(np.int8)
+
+    n_models = int(arr.shape[1])
+    if families is None:
+        fams = [f"family_{j}" for j in range(n_models)]
+    else:
+        fams = [str(f) for f in families]
+        if len(fams) != n_models:
+            raise ValueError(
+                f"families length ({len(fams)}) does not match oof_probs_matrix columns ({n_models})"
+            )
+
+    losses = _binary_log_loss_per_model(arr, y_bin, eps=float(eps))
+    ranked = sorted(range(n_models), key=lambda j: (round(float(losses[j]), 12), j))
+    limit_k = n_models if top_k is None else min(int(top_k), n_models)
+    dedup_floor = float(min_l1_dedup)
+    quota = int(max_per_family) if max_per_family is not None else None
+
+    selected: List[int] = []
+    fam_counts: Counter[str] = Counter()
+    dropped_clone: List[int] = []
+    dropped_quota: List[int] = []
+
+    for j in ranked:
+        if len(selected) >= limit_k:
+            break
+        col_j = arr[:, j]
+        if dedup_floor > 0.0 and any(
+            float(np.mean(np.abs(col_j - arr[:, prev]))) < dedup_floor for prev in selected
+        ):
+            dropped_clone.append(j)
+            continue
+        if quota is not None and fam_counts[fams[j]] >= quota:
+            dropped_quota.append(j)
+            continue
+        selected.append(j)
+        fam_counts[fams[j]] += 1
+
+    if not selected:
+        selected = [ranked[0]]
+        fam_counts[fams[ranked[0]]] = 1
+
+    diag: Dict[str, Any] = {
+        "n_input_views": n_models,
+        "n_selected_views": len(selected),
+        "selected_indices": list(selected),
+        "dropped_clone_indices": dropped_clone,
+        "dropped_quota_indices": dropped_quota,
+        "n_dropped_clone": len(dropped_clone),
+        "n_dropped_quota": len(dropped_quota),
+        "min_l1_dedup": dedup_floor,
+        "max_per_family": quota,
+        "selected_family_counts": dict(sorted(fam_counts.items())),
+        "model_oof_log_losses": [float(x) for x in losses],
+    }
+    return np.asarray(selected, dtype=np.int64), diag
+
+
+def _to_prob_matrix(probs: Union[np.ndarray, Sequence[Any]]) -> Tuple[np.ndarray, bool]:
+    """Normalize 1D binary probabilities `(n,)` to `(n, 2)` `[1 - p, p]`, or pass 2D `(n, K)`."""
+    arr = np.asarray(probs, dtype=np.float64)
+    if arr.ndim == 1:
+        if arr.size == 0:
+            raise ValueError("probs must be non-empty")
+        if not np.all(np.isfinite(arr)):
+            raise ValueError("probs must contain only finite values")
+        p1 = np.clip(arr, 0.0, 1.0)
+        return np.column_stack([1.0 - p1, p1]), True
+    if arr.ndim == 2:
+        if arr.shape[0] == 0 or arr.shape[1] < 2:
+            raise ValueError(
+                f"2D probs must have shape (n_samples, n_classes >= 2), got {arr.shape}"
+            )
+        if not np.all(np.isfinite(arr)):
+            raise ValueError("probs must contain only finite values")
+        return arr, False
+    raise ValueError(f"probs must be 1D or 2D, got ndim={arr.ndim}")
+
+
+def _expected_mcc_calls_oof(P: np.ndarray, *, max_iter: int = 30) -> np.ndarray:
+    """Fixed-point expected-MCC calls strictly on inner-OOF probability matrix `P` `(n, K)`."""
+    n_classes = int(P.shape[1])
+    calls = np.argmax(P, axis=1).astype(np.int64)
+    for _ in range(int(max_iter)):
+        C = np.zeros((n_classes, n_classes), dtype=np.float64)
+        for k in range(n_classes):
+            mask = calls == k
+            if np.any(mask):
+                C[:, k] = P[mask].sum(axis=0)
+        s = float(C.sum())
+        c_diag = float(np.trace(C))
+        p_k = C.sum(axis=0)
+        t_k = C.sum(axis=1)
+        num = c_diag * s - float(np.dot(p_k, t_k))
+        denom = max(s * s - float(np.dot(p_k, p_k)), 1e-12)
+        M = np.zeros((n_classes, n_classes), dtype=np.float64)
+        for t in range(n_classes):
+            for col in range(n_classes):
+                M[t, col] = (s * (1.0 if t == col else 0.0) - t_k[col]) + (num / denom) * p_k[col]
+        new_calls = np.argmax(P @ M, axis=1).astype(np.int64)
+        if np.array_equal(new_calls, calls):
+            break
+        calls = new_calls
+    return calls
+
+
+def fit_locked_asymmetric_payoff(
+    oof_probs: Union[np.ndarray, Sequence[Any]],
+    y_train: Optional[Union[np.ndarray, Sequence[int]]] = None,
+    *,
+    cost_fn: float = 1.5,
+    cost_fp: float = 1.0,
+    mode: str = "balanced_bayes_cost",
+    min_threshold: float = 0.05,
+    max_threshold: float = 0.95,
+    eps: float = DEFAULT_EPS,
+    return_diagnostics: bool = False,
+) -> Union[np.ndarray, Tuple[np.ndarray, Dict[str, Any]]]:
+    """Fit a frozen linear payoff matrix `M` strictly on inner-OOF probabilities and labels.
+
+    Applying `apply_locked_payoff(probs_test, M)` evaluates `P_test @ M` row-by-row with
+    zero transductive test-batch drift (bit-for-bit identical whether scored one isolate
+    at a time or in arbitrary batches).
+
+    Modes
+    -----
+    - `"balanced_bayes_cost"`: Empirical inner-OOF sweep minimizing prevalence-normalized
+      asymmetric risk `cost_fn * FNR + cost_fp * FPR`, encoded as exact `2x2` matrix
+      `M = diag(t*, 1 - t*)`.
+    - `"analytic_balanced"`: Zero-variance analytical prevalence-normalized Bayes payoff
+      `t* = clip((cost_fp * pi_tr) / (cost_fp * pi_tr + cost_fn * (1 - pi_tr)), min_t, max_t)`
+      encoded as `M = diag(t*, 1 - t*)`.
+    - `"bayes_cost"`: Empirical inner-OOF sweep minimizing prevalence-weighted cost
+      `cost_fn * pi_tr * FNR + cost_fp * (1 - pi_tr) * FPR`, encoded as `M = diag(t*, 1 - t*)`.
+    - `"analytic_bayes"`: Analytical prior-agnostic asymmetric Bayes payoff
+      `t* = clip(cost_fp / (cost_fn + cost_fp), min_t, max_t)`, encoded as `M = diag(t*, 1 - t*)`.
+    - `"emcc"`: General `K x K` (`K >= 2`) inner-OOF Bayes-optimal expected-MCC linear
+      payoff matrix fitted strictly on inner-OOF probabilities.
+    """
+    if mode not in VALID_PAYOFF_MODES:
+        raise ValueError(f"Unknown payoff mode {mode!r}; expected one of {VALID_PAYOFF_MODES}")
+    if not math.isfinite(cost_fn) or float(cost_fn) <= 0.0:
+        raise ValueError(f"cost_fn must be finite and > 0, got {cost_fn}")
+    if not math.isfinite(cost_fp) or float(cost_fp) <= 0.0:
+        raise ValueError(f"cost_fp must be finite and > 0, got {cost_fp}")
+    min_t = float(min_threshold)
+    max_t = float(max_threshold)
+    if not (math.isfinite(min_t) and math.isfinite(max_t) and 0.0 <= min_t <= max_t <= 1.0):
+        raise ValueError(
+            f"Thresholds must satisfy 0 <= min_threshold <= max_threshold <= 1, "
+            f"got ({min_threshold}, {max_threshold})"
+        )
+    if not math.isfinite(eps) or not (0.0 < float(eps) < 0.5):
+        raise ValueError(f"eps must lie in (0, 0.5), got {eps}")
+
+    P_mat, _ = _to_prob_matrix(oof_probs)
+    n_train, n_classes = P_mat.shape
+    cfn = float(cost_fn)
+    cfp = float(cost_fp)
+
+    if mode == "emcc":
+        calls = _expected_mcc_calls_oof(P_mat)
+        C = np.zeros((n_classes, n_classes), dtype=np.float64)
+        for k in range(n_classes):
+            mask = calls == k
+            if np.any(mask):
+                C[:, k] = P_mat[mask].sum(axis=0)
+        s = float(C.sum())
+        c_diag = float(np.trace(C))
+        p_k = C.sum(axis=0)
+        t_k = C.sum(axis=1)
+        num = c_diag * s - float(np.dot(p_k, t_k))
+        denom = max(s * s - float(np.dot(p_k, p_k)), 1e-12)
+        M = np.zeros((n_classes, n_classes), dtype=np.float64)
+        for t in range(n_classes):
+            for col in range(n_classes):
+                M[t, col] = (s * (1.0 if t == col else 0.0) - t_k[col]) + (num / denom) * p_k[col]
+        eff_t: Optional[float] = None
+        if n_classes == 2:
+            d0 = M[0, 1] - M[0, 0]
+            d1 = M[1, 1] - M[1, 0]
+            eff_t = float(np.clip(-d0 / (d1 - d0), 0.0, 1.0)) if abs(d1 - d0) > 1e-12 else 0.5
+        diag = {
+            "payoff_mode": mode,
+            "n_train": int(n_train),
+            "n_classes": int(n_classes),
+            "effective_threshold": eff_t,
+        }
+        return (M, diag) if return_diagnostics else M
+
+    if n_classes != 2:
+        raise ValueError(
+            f"Payoff mode {mode!r} requires binary probabilities (1D or 2 columns), got {n_classes} columns"
+        )
+    p1 = P_mat[:, 1]
+
+    if mode == "analytic_bayes":
+        thr = float(np.clip(cfp / (cfn + cfp), min_t, max_t))
+        M = np.array([[thr, 0.0], [0.0, 1.0 - thr]], dtype=np.float64)
+        diag = {
+            "payoff_mode": mode,
+            "n_train": int(n_train),
+            "n_classes": 2,
+            "cost_fn": cfn,
+            "cost_fp": cfp,
+            "effective_threshold": thr,
+        }
+        return (M, diag) if return_diagnostics else M
+
+    if y_train is None:
+        raise ValueError(f"y_train is required for payoff mode {mode!r}")
+    y_raw = np.asarray(y_train, dtype=np.float64).ravel()
+    if y_raw.size != n_train:
+        raise ValueError(
+            f"y_train length ({y_raw.size}) does not match oof_probs length ({n_train})"
+        )
+    if not np.all(np.isfinite(y_raw)):
+        raise ValueError("y_train must contain only finite values")
+    y_bin = (y_raw > 0.5).astype(np.int8)
+
+    if mode == "analytic_balanced":
+        n_pos = int(np.sum(y_bin == 1))
+        n_neg = int(n_train - n_pos)
+        pi_raw = float(n_pos) / float(n_train)
+        if n_pos == 0 or n_neg == 0:
+            thr = float(np.clip(cfp / (cfn + cfp), min_t, max_t))
+        else:
+            pi_c = float(np.clip(pi_raw, float(eps), 1.0 - float(eps)))
+            thr = float(np.clip((cfp * pi_c) / (cfp * pi_c + cfn * (1.0 - pi_c)), min_t, max_t))
+        M = np.array([[thr, 0.0], [0.0, 1.0 - thr]], dtype=np.float64)
+        diag = {
+            "payoff_mode": mode,
+            "n_train": int(n_train),
+            "n_classes": 2,
+            "n_pos": n_pos,
+            "n_neg": n_neg,
+            "train_prevalence": pi_raw,
+            "cost_fn": cfn,
+            "cost_fp": cfp,
+            "effective_threshold": thr,
+            "degenerate_single_class": bool(n_pos == 0 or n_neg == 0),
+        }
+        return (M, diag) if return_diagnostics else M
+
+    # Empirical OOF sweep modes: "balanced_bayes_cost" or "bayes_cost"
+    thr, cal_diag = calibrate_oof_threshold(
+        p1,
+        y_bin,
+        mode=mode,
+        vme_cost=cfn,
+        me_cost=cfp,
+        min_threshold=min_t,
+        max_threshold=max_t,
+        return_diagnostics=True,
+    )
+    M = np.array([[float(thr), 0.0], [0.0, 1.0 - float(thr)]], dtype=np.float64)
+    diag = {
+        **cal_diag,
+        "payoff_mode": mode,
+        "n_classes": 2,
+        "cost_fn": cfn,
+        "cost_fp": cfp,
+        "effective_threshold": float(thr),
+    }
+    return (M, diag) if return_diagnostics else M
+
+
+def apply_locked_payoff(
+    probs: Union[np.ndarray, Sequence[Any]],
+    payoff_matrix: Union[np.ndarray, Sequence[Any]],
+) -> np.ndarray:
+    """Apply a frozen `(K, K)` linear payoff matrix `M` to probabilities with zero batch drift."""
+    P_mat, _ = _to_prob_matrix(probs)
+    M = np.asarray(payoff_matrix, dtype=np.float64)
+    n_classes = int(P_mat.shape[1])
+    if M.ndim != 2 or M.shape != (n_classes, n_classes):
+        raise ValueError(
+            f"payoff_matrix must have shape ({n_classes}, {n_classes}), got {M.shape}"
+        )
+    if not np.all(np.isfinite(M)):
+        raise ValueError("payoff_matrix must contain only finite values")
+
+    scores = P_mat @ M
+    if n_classes == 2:
+        # Deterministic boundary tie-break matching `p >= threshold` when `M = diag(t, 1 - t)`.
+        return (scores[:, 1] >= scores[:, 0] - 1e-15).astype(np.int8)
+    return np.argmax(scores, axis=1).astype(np.int64)
+
+
+class CalibratedProbCombiner:
+    """Fold-isolated multi-model probability combiner with optional zero-clone /
+    archetype-quota selection, OOF weighting, and OOF threshold or locked payoff calibration.
+
+    Fits optional clone deduplication, per-family diversity quotas, OOF log-loss model
+    weights, and either an OOF decision threshold or a frozen linear payoff matrix
+    strictly on `(oof_probs_matrix, y_train)` with zero reads from any outer test fold.
     """
 
     def __init__(
@@ -420,6 +775,10 @@ class CalibratedProbCombiner:
         huber_delta: float = DEFAULT_HUBER_DELTA,
         huber_n_iter: int = DEFAULT_HUBER_N_ITER,
         eps: float = DEFAULT_EPS,
+        min_l1_dedup: Optional[float] = None,
+        max_per_family: Optional[int] = None,
+        top_k: Optional[int] = None,
+        payoff_mode: Optional[str] = None,
     ) -> None:
         if method not in VALID_POOLING_METHODS:
             raise ValueError(
@@ -459,6 +818,16 @@ class CalibratedProbCombiner:
             raise ValueError(f"huber_n_iter must be >= 1, got {huber_n_iter}")
         if not math.isfinite(eps) or not (0.0 < float(eps) < 0.5):
             raise ValueError(f"eps must lie in (0, 0.5), got {eps}")
+        if min_l1_dedup is not None and (not math.isfinite(min_l1_dedup) or float(min_l1_dedup) < 0.0):
+            raise ValueError(f"min_l1_dedup must be finite and >= 0, got {min_l1_dedup}")
+        if max_per_family is not None and (isinstance(max_per_family, bool) or int(max_per_family) < 1):
+            raise ValueError(f"max_per_family must be an integer >= 1, got {max_per_family}")
+        if top_k is not None and (isinstance(top_k, bool) or int(top_k) < 1):
+            raise ValueError(f"top_k must be an integer >= 1, got {top_k}")
+        if payoff_mode is not None and payoff_mode not in VALID_PAYOFF_MODES:
+            raise ValueError(
+                f"Unknown payoff_mode {payoff_mode!r}; expected one of {VALID_PAYOFF_MODES}"
+            )
 
         self.method: str = str(method)
         self.weighting: str = str(weighting)
@@ -474,16 +843,32 @@ class CalibratedProbCombiner:
         self.huber_delta: float = float(huber_delta)
         self.huber_n_iter: int = int(huber_n_iter)
         self.eps: float = float(eps)
+        self.min_l1_dedup: Optional[float] = float(min_l1_dedup) if min_l1_dedup is not None else None
+        self.max_per_family: Optional[int] = int(max_per_family) if max_per_family is not None else None
+        self.top_k: Optional[int] = int(top_k) if top_k is not None else None
+        self.payoff_mode: Optional[str] = str(payoff_mode) if payoff_mode is not None else None
 
         # Fitted state
         self.fitted_: bool = False
         self.n_models_: int = 0
+        self.n_selected_models_: int = 0
+        self.selected_indices_: Optional[np.ndarray] = None
+        self.selection_diagnostics_: Dict[str, Any] = {}
         self.n_train_: int = 0
         self.train_prevalence_: float = 0.5
         self.weights_: Optional[np.ndarray] = None
         self.model_oof_log_losses_: Optional[np.ndarray] = None
         self.threshold_: float = 0.5
         self.threshold_diagnostics_: Dict[str, Any] = {}
+        self.payoff_matrix_: Optional[np.ndarray] = None
+        self.payoff_diagnostics_: Dict[str, Any] = {}
+
+    def _selection_enabled(self) -> bool:
+        return (
+            self.min_l1_dedup is not None
+            or self.max_per_family is not None
+            or self.top_k is not None
+        )
 
     def _pool(self, probs_2d: np.ndarray, weights: np.ndarray) -> np.ndarray:
         if self.method == "fisher_rao_l2":
@@ -506,8 +891,10 @@ class CalibratedProbCombiner:
         self,
         oof_probs_matrix: Union[np.ndarray, Sequence[Any]],
         y_train: Union[np.ndarray, Sequence[int]],
+        *,
+        families: Optional[Sequence[str]] = None,
     ) -> "CalibratedProbCombiner":
-        """Fit model weights (if configured) and OOF decision threshold strictly on training OOF."""
+        """Fit view selection (if enabled), model weights, and OOF threshold/payoff strictly on OOF."""
         arr = np.asarray(oof_probs_matrix, dtype=np.float64)
         if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
             raise ValueError(
@@ -526,47 +913,103 @@ class CalibratedProbCombiner:
         y_bin = (y_raw > 0.5).astype(np.int8)
 
         n_train, n_models = arr.shape
-        losses = _binary_log_loss_per_model(arr, y_bin, eps=self.eps)
+        if self._selection_enabled():
+            sel_idx, sel_diag = deduplicate_and_quota_views(
+                arr,
+                y_bin,
+                families=families,
+                min_l1_dedup=0.0 if self.min_l1_dedup is None else self.min_l1_dedup,
+                max_per_family=self.max_per_family,
+                top_k=self.top_k,
+                eps=self.eps,
+            )
+            arr_use = arr[:, sel_idx]
+        else:
+            if families is not None and len(list(families)) != n_models:
+                raise ValueError(
+                    f"families length ({len(list(families))}) does not match oof_probs_matrix columns ({n_models})"
+                )
+            sel_idx = np.arange(n_models, dtype=np.int64)
+            sel_diag = {
+                "n_input_views": int(n_models),
+                "n_selected_views": int(n_models),
+                "selected_indices": sel_idx.tolist(),
+                "n_dropped_clone": 0,
+                "n_dropped_quota": 0,
+            }
+            arr_use = arr
+
+        n_sel = int(arr_use.shape[1])
+        losses = _binary_log_loss_per_model(arr_use, y_bin, eps=self.eps)
 
         if self.weighting == "equal":
-            w = np.full(n_models, 1.0 / float(n_models), dtype=np.float64)
+            w = np.full(n_sel, 1.0 / float(n_sel), dtype=np.float64)
         elif self.weighting == "fixed":
-            _, w, _ = _validate_probs_and_weights(arr, self.model_weights, eps=self.eps)
+            assert self.model_weights is not None
+            if len(self.model_weights) == n_models and self._selection_enabled():
+                sel_w = [self.model_weights[int(i)] for i in sel_idx]
+            else:
+                sel_w = list(self.model_weights)
+            _, w, _ = _validate_probs_and_weights(arr_use, sel_w, eps=self.eps)
         else:  # oof_log_loss
             shifted = -(losses - float(np.min(losses))) / self.log_loss_temperature
             logits_w = np.exp(np.clip(shifted, -500.0, 0.0))
             w = logits_w / float(np.sum(logits_w))
 
-        oof_pooled = self._pool(arr, w)
-        threshold, diag = calibrate_oof_threshold(
-            oof_pooled,
-            y_bin,
-            mode=self.threshold_mode,
-            vme_cost=self.vme_cost,
-            me_cost=self.me_cost,
-            min_threshold=self.min_threshold,
-            max_threshold=self.max_threshold,
-            return_diagnostics=True,
-        )
+        oof_pooled = self._pool(arr_use, w)
+
+        if self.payoff_mode is not None:
+            M_pay, p_diag = fit_locked_asymmetric_payoff(
+                oof_pooled,
+                y_bin,
+                cost_fn=self.vme_cost,
+                cost_fp=self.me_cost,
+                mode=self.payoff_mode,
+                min_threshold=self.min_threshold,
+                max_threshold=self.max_threshold,
+                eps=self.eps,
+                return_diagnostics=True,
+            )
+            eff_thr = p_diag.get("effective_threshold")
+            threshold = 0.5 if eff_thr is None else float(eff_thr)
+            diag = dict(p_diag)
+        else:
+            M_pay = None
+            p_diag = {}
+            threshold, diag = calibrate_oof_threshold(
+                oof_pooled,
+                y_bin,
+                mode=self.threshold_mode,
+                vme_cost=self.vme_cost,
+                me_cost=self.me_cost,
+                min_threshold=self.min_threshold,
+                max_threshold=self.max_threshold,
+                return_diagnostics=True,
+            )
 
         self.n_train_ = int(n_train)
         self.n_models_ = int(n_models)
+        self.n_selected_models_ = int(n_sel)
+        self.selected_indices_ = sel_idx
+        self.selection_diagnostics_ = sel_diag
         self.train_prevalence_ = float(np.mean(y_bin))
         self.weights_ = w
         self.model_oof_log_losses_ = losses
         self.threshold_ = float(threshold)
         self.threshold_diagnostics_ = diag
+        self.payoff_matrix_ = M_pay
+        self.payoff_diagnostics_ = p_diag
         self.fitted_ = True
         return self
 
     def _check_fitted(self) -> None:
-        if not self.fitted_ or self.weights_ is None:
+        if not self.fitted_ or self.weights_ is None or self.selected_indices_ is None:
             raise RuntimeError("CalibratedProbCombiner must be fitted before prediction.")
 
     def predict_proba(self, test_probs_matrix: Union[np.ndarray, Sequence[Any]]) -> np.ndarray:
-        """Pool base-model probabilities for `test_probs_matrix` using frozen training weights."""
+        """Pool base-model probabilities for `test_probs_matrix` using frozen training selection & weights."""
         self._check_fitted()
-        assert self.weights_ is not None
+        assert self.weights_ is not None and self.selected_indices_ is not None
         arr = np.asarray(test_probs_matrix, dtype=np.float64)
         if arr.ndim != 2 or arr.shape[0] == 0:
             raise ValueError(
@@ -578,18 +1021,20 @@ class CalibratedProbCombiner:
             )
         if not np.all(np.isfinite(arr)):
             raise ValueError("test_probs_matrix must contain only finite values")
-        return self._pool(arr, self.weights_)
+        return self._pool(arr[:, self.selected_indices_], self.weights_)
 
     def predict(self, test_probs_matrix: Union[np.ndarray, Sequence[Any]]) -> np.ndarray:
-        """Predict binary class labels using pooled probabilities and the calibrated OOF threshold."""
+        """Predict binary labels via frozen locked payoff matrix (if configured) or calibrated OOF threshold."""
         probs = self.predict_proba(test_probs_matrix)
+        if self.payoff_matrix_ is not None:
+            return apply_locked_payoff(probs, self.payoff_matrix_)
         return (probs >= self.threshold_).astype(np.int8)
 
     def state_fingerprint(self) -> str:
         """Deterministic SHA-256 fingerprint of fitted combiner state (zero IDs)."""
         self._check_fitted()
-        assert self.weights_ is not None
-        payload = {
+        assert self.weights_ is not None and self.selected_indices_ is not None
+        payload: Dict[str, Any] = {
             "schema": PROB_COMBINER_SCHEMA,
             "method": self.method,
             "weighting": self.weighting,
@@ -601,14 +1046,30 @@ class CalibratedProbCombiner:
             "weights": [round(float(x), 12) for x in self.weights_],
             "threshold": round(self.threshold_, 12),
         }
+        if self._selection_enabled():
+            payload["min_l1_dedup"] = (
+                round(self.min_l1_dedup, 12) if self.min_l1_dedup is not None else None
+            )
+            payload["max_per_family"] = self.max_per_family
+            payload["top_k"] = self.top_k
+            payload["selected_indices"] = [int(i) for i in self.selected_indices_]
+        if self.payoff_mode is not None and self.payoff_matrix_ is not None:
+            payload["payoff_mode"] = self.payoff_mode
+            payload["payoff_matrix"] = [
+                [round(float(v), 12) for v in row] for row in self.payoff_matrix_
+            ]
         raw = json.dumps(payload, sort_keys=True).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize zero-ID fitted combiner configuration and OOF summary."""
         self._check_fitted()
-        assert self.weights_ is not None and self.model_oof_log_losses_ is not None
-        return {
+        assert (
+            self.weights_ is not None
+            and self.model_oof_log_losses_ is not None
+            and self.selected_indices_ is not None
+        )
+        out: Dict[str, Any] = {
             "schema": PROB_COMBINER_SCHEMA,
             "method": self.method,
             "weighting": self.weighting,
@@ -617,6 +1078,8 @@ class CalibratedProbCombiner:
             "me_cost": self.me_cost,
             "n_train": self.n_train_,
             "n_models": self.n_models_,
+            "n_selected_models": self.n_selected_models_,
+            "selected_indices": [int(i) for i in self.selected_indices_],
             "train_prevalence": self.train_prevalence_,
             "weights": [float(x) for x in self.weights_],
             "model_oof_log_losses": [float(x) for x in self.model_oof_log_losses_],
@@ -624,3 +1087,15 @@ class CalibratedProbCombiner:
             "threshold_diagnostics": dict(self.threshold_diagnostics_),
             "predictor_fingerprint": self.state_fingerprint(),
         }
+        if self._selection_enabled():
+            out["min_l1_dedup"] = self.min_l1_dedup
+            out["max_per_family"] = self.max_per_family
+            out["top_k"] = self.top_k
+            out["selection_diagnostics"] = dict(self.selection_diagnostics_)
+        if self.payoff_mode is not None and self.payoff_matrix_ is not None:
+            out["payoff_mode"] = self.payoff_mode
+            out["payoff_matrix"] = [
+                [float(v) for v in row] for row in self.payoff_matrix_
+            ]
+            out["payoff_diagnostics"] = dict(self.payoff_diagnostics_)
+        return out
