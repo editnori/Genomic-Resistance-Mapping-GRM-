@@ -1099,7 +1099,8 @@ pub fn calibrate_auglag_inner_oof_sigma(
     for (j, inner_val) in inner_folds.iter().enumerate() {
         let inner_tr_all = train.and_not(inner_val);
         if inner_tr_all.count() < 2 {
-            let base = gbt::auglag_censored_base(value, censor, w_exact, lambda_cens, &inner_tr_all);
+            let base =
+                gbt::auglag_censored_base(value, censor, w_exact, lambda_cens, &inner_tr_all);
             for i in inner_val.iter_ones() {
                 oof_pred[i] = base;
             }
@@ -2166,11 +2167,8 @@ impl FoldCtx<'_> {
                             } else {
                                 "k31_fallback"
                             };
-                            let oof_seed = self
-                                .cfg
-                                .seed
-                                .wrapping_add(f as u64)
-                                .wrapping_add(70_003);
+                            let oof_seed =
+                                self.cfg.seed.wrapping_add(f as u64).wrapping_add(70_003);
                             match calibrate_auglag_inner_oof_sigma(
                                 raw_x,
                                 self.y,
@@ -2213,7 +2211,8 @@ impl FoldCtx<'_> {
                                     } else {
                                         let mut disagreements = 0usize;
                                         for i in test.iter_ones() {
-                                            let dh = bounds.dual_head_predict(pred_latent[i], sigma);
+                                            let dh =
+                                                bounds.dual_head_predict(pred_latent[i], sigma);
                                             if let Some(bp) = fold.breakpoint
                                                 && dh.clinical_resistant(bp.r_above)
                                                     != dh.clamped_clinical_resistant(bp.r_above)
@@ -2718,8 +2717,7 @@ pub fn fit_plan_with_options(
             .iter()
             .any(|&i| !out.oof_auglag_b1_latent[i].is_some_and(f64::is_finite))
     {
-        out.oof_auglag_b1_unavailable =
-            Some("a latent prediction is not a finite number".into());
+        out.oof_auglag_b1_unavailable = Some("a latent prediction is not a finite number".into());
         out.oof_auglag_b1.iter_mut().for_each(|p| *p = None);
     }
     if out.oof_auglag_b1_unavailable.is_some() {
@@ -5508,7 +5506,7 @@ mod tests {
 
     #[test]
     fn oof_auglag_b1_study_and_lineage_grouped_sigma_prevents_insample_underdispersion_and_poisoning()
-    {
+     {
         // Synthetic 180-sample cohort across 6 studies and 18 lineages with mixed exact,
         // left-censored, and right-censored MICs. Features 0..2 are causal; features 2..20
         // are random/study-confounded noise features that a GBT overfits in-sample.
