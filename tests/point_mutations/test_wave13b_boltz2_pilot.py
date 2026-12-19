@@ -7,6 +7,8 @@ residue coordinate is referenced.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import math
 import os
@@ -364,8 +366,11 @@ class Wave13BBoltz2PilotTests(unittest.TestCase):
     def test_cli_smoke_test_prepare_extract_and_bash_syntax(self):
         with tempfile.TemporaryDirectory() as td:
             work_smoke = Path(td) / "cli_smoke"
-            rc = B2.main(["--smoke-test", "--work-dir", str(work_smoke), "--num-gpus", "4"])
+            buf_smoke = io.StringIO()
+            with contextlib.redirect_stdout(buf_smoke):
+                rc = B2.main(["--smoke-test", "--work-dir", str(work_smoke), "--num-gpus", "4"])
             self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(buf_smoke.getvalue())["smoke_status"], "ok")
 
             msa_sh = work_smoke / "boltz2_inputs" / "bootstrap_shared_msa.sh"
             run_sh = work_smoke / "boltz2_inputs" / "run_boltz2_multigpu_shards.sh"
@@ -427,9 +432,17 @@ class Wave13BBoltz2PilotTests(unittest.TestCase):
                 encoding="utf-8",
             )
             work_prep = Path(td) / "cli_prep"
-            self.assertEqual(B2.main(["--mode", "prepare", "--work-dir", str(work_prep), "--spec-json", str(spec_p)]), 0)
+            buf_prep = io.StringIO()
+            with contextlib.redirect_stdout(buf_prep):
+                rc_prep = B2.main(["--mode", "prepare", "--work-dir", str(work_prep), "--spec-json", str(spec_p)])
+            self.assertEqual(rc_prep, 0)
+            self.assertEqual(json.loads(buf_prep.getvalue())["n_yaml_written"], 2)
             self.assertTrue((work_prep / "boltz2_inputs" / "manifest.json").is_file())
-            self.assertEqual(B2.main(["--mode", "extract", "--work-dir", str(work_prep)]), 0)
+            buf_ext = io.StringIO()
+            with contextlib.redirect_stdout(buf_ext):
+                rc_ext = B2.main(["--mode", "extract", "--work-dir", str(work_prep)])
+            self.assertEqual(rc_ext, 0)
+            self.assertEqual(json.loads(buf_ext.getvalue())["n_mutants"], 1)
             self.assertTrue((work_prep / "boltz2_deltas_summary.json").is_file())
 
 
