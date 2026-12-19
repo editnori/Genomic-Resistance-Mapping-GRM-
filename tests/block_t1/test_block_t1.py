@@ -713,6 +713,132 @@ class TestBlockT1AggregationHolmAndSanitizer(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 agg.sanitize_files_strict([bad_file])
 
+    def test_species_runner_conformal_v2_zero_oracle_and_diagnostic_quarantine(self) -> None:
+        """Wired `evaluate_clinical_calibration_suite` uses zero-oracle `nonempty_mondrian`
+        (`empty_rate == 0.0`) on native T1 and passes `allow_oracle_diagnostic=True` ONLY
+        on explicit canonical/Vivli prior-grid diagnostic LSWC sweeps."""
+        rng = np.random.default_rng(20261219)
+        y_tr = np.array([0] * 60 + [1] * 60, dtype=np.int8)
+        # Cleanly separated training OOF probabilities so legacy Mondrian creates `{}` at p ~ 0.5
+        s_tr = np.concatenate([
+            rng.uniform(0.01, 0.12, size=60),
+            rng.uniform(0.88, 0.99, size=60),
+        ])
+        pred = feat.sel_cal.FixedTempConformalPredictor().fit(s_tr, y_tr)
+
+        # Include ambiguous probabilities at 0.50 where raw legacy Mondrian emits `{}` empty sets
+        s_te = np.concatenate([
+            rng.uniform(0.02, 0.15, size=20),
+            np.full(20, 0.50, dtype=np.float64),
+            rng.uniform(0.85, 0.98, size=20),
+        ])
+        y_te = np.array([False] * 30 + [True] * 30, dtype=bool)
+        p_platt = pred.scaler.transform(s_te)
+
+        # Confirm the test fixture genuinely triggers legacy empty sets (non-trivial guard test)
+        leg_r, leg_s = pred.predict_sets(s_te, mode="legacy_mondrian", alpha=0.10)
+        self.assertGreater(float(np.mean((~leg_r) & (~leg_s))), 0.0)
+
+        # Spy on `pred.predict_sets` to verify exact quarantine discipline
+        recorded_calls: list[dict[str, object]] = []
+        orig_predict_sets = pred.predict_sets
+
+        def _spy_predict_sets(*args, **kwargs):
+            recorded_calls.append(dict(kwargs))
+            return orig_predict_sets(*args, **kwargs)
+
+        pred.predict_sets = _spy_predict_sets  # type: ignore[method-assign]
+        vivli_priors = {"ATLAS": {"escherichia_coli__ceftriaxone": 0.18}}
+        suite = spr.evaluate_clinical_calibration_suite(
+            y_te,
+            s_te,
+            p_platt,
+            pred,
+            pi_train=float(pred.scaler.pi_train_),
+            dataset="escherichia_coli__ceftriaxone",
+            vivli_priors_by_program=vivli_priors,
+        )
+
+        cn = suite["conformal_native"]
+        self.assertEqual(cn["policy"], "nonempty_mondrian")
+        self.assertFalse(cn["oracle_prevalence_used"])
+        self.assertFalse(cn["online_aci_enabled"])
+        self.assertEqual(cn["empty_rate"], 0.0)
+        self.assertIn("asymmetric_clinical", cn)
+        self.assertEqual(cn["asymmetric_clinical"]["empty_rate"], 0.0)
+        self.assertFalse(cn["asymmetric_clinical"]["oracle_prevalence_used"])
+        for alpha in agg.CONFORMAL_ALPHAS:
+            key = f"a{int(round(alpha * 100)):02d}"
+            self.assertIn(key, cn["by_alpha"])
+            self.assertEqual(cn["by_alpha"][key]["nonempty_mondrian"]["empty_rate"], 0.0)
+
+        # Verify `allow_oracle_diagnostic=True` is ONLY used on explicit prior-grid LSWC sweeps
+        oracle_calls = [c for c in recorded_calls if c.get("allow_oracle_diagnostic")]
+        blind_calls = [c for c in recorded_calls if not c.get("allow_oracle_diagnostic")]
+        expected_diag_priors = list(agg.CANONICAL_PREVALENCE_GRID) + [0.18]
+        self.assertEqual(len(oracle_calls), len(expected_diag_priors))
+        for call in oracle_calls:
+            self.assertEqual(call.get("mode"), "lswc")
+            self.assertIn(call.get("pi_target"), expected_diag_priors)
+        self.assertGreater(len(blind_calls), 0)
+        for call in blind_calls:
+            self.assertEqual(call.get("mode"), "nonempty_mondrian")
+            self.assertIsNone(call.get("pi_target"))
+
+        # Verify default Area 4B-v2 MIC arm list includes `oof-auglag-b1` plus legacy comparators
+        self.assertIn("oof-auglag-b1", spr.DEFAULT_MIC_ARMS_V2)
+        self.assertIn("plate-clamped-sigma15-clip", spr.DEFAULT_MIC_ARMS_V2)
+        self.assertEqual(spr._resolve_mic_arms(None), spr.DEFAULT_MIC_ARMS_V2)
+        self.assertEqual(spr._resolve_mic_arms(spr.LEGACY_MIC_ARMS), spr.LEGACY_MIC_ARMS)
+        self.assertEqual(spr._resolve_mic_arms(["released,oof-auglag-b1"]), ("released", "oof-auglag-b1"))
+
+        # Verify `aggregate_species_reports` ingests Area 4B-v2 `conformal_native` and `oof_auglag_b1` cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            sp_dir = td / "species"
+            out_dir = td / "out"
+            sp_dir.mkdir()
+            for idx, sp in enumerate(("sp_a", "sp_b", "sp_c", "sp_d", "sp_e")):
+                doc = {
+                    "schema": "grm-area4b-block-t1-species-v1",
+                    "species": sp,
+                    "n_t1_unique_genomes": 60,
+                    "n_t1_fetched": 60,
+                    "n_t1_dedup_clean_genomes": 60,
+                    "dedup_summary": {"counts_by_class": {"CLEAN": 60}},
+                    "datasets": [{
+                        "dataset": f"{sp}__ceftriaxone",
+                        "species": sp,
+                        "drug": "ceftriaxone",
+                        "n_train": 120,
+                        "dedup_clean": {
+                            "n": 60, "n_r": 30, "n_s": 30,
+                            "area4b_full_050": {"balanced_accuracy": 0.92, "vme": 0.05, "me": 0.08, "log_loss": 0.25},
+                            "rev14_gbt": {"balanced_accuracy": 0.85, "vme": 0.12, "me": 0.15},
+                        },
+                        "clinical_calibration": suite,
+                    }],
+                    "mic_datasets": [{
+                        "dataset": f"{sp}__ceftriaxone",
+                        "species": sp,
+                        "drug": "ceftriaxone",
+                        "primary_p3_eligible": True,
+                        "n_test_mic": 120,
+                        "n_test_exact": 80,
+                        "arms": {
+                            "released": {"interval_nll": 1.85, "ca": 0.81, "ea_exact": 0.72, "ea_all": 0.80, "vme": 0.18},
+                            "plate_clamped_sigma15_clip": {"interval_nll": 1.40, "ca": 0.88, "ea_exact": 0.74, "ea_all": 0.85, "vme": 0.11},
+                            "oof_auglag_b1": {"interval_nll": 1.15, "ca": 0.91, "ea_exact": 0.78, "ea_all": 0.89, "vme": 0.08},
+                        },
+                    }],
+                }
+                (sp_dir / f"{sp}.json").write_text(json.dumps(doc), encoding="utf-8")
+            agg_res = agg.aggregate_species_reports(list(sp_dir.glob("*.json")), out_dir, frozen_commit_sha="0" * 40, n_boot=200, seed=7)
+            self.assertTrue(agg_res["holm_primary_dedup_clean"]["P3"]["preregistered_pass"])
+            self.assertAlmostEqual(agg_res["holm_primary_dedup_clean"]["P3"]["interval_nll"]["median"], -0.70, places=6)
+            self.assertTrue(math.isfinite(agg_res["holm_primary_dedup_clean"]["P4"]["median_lswc_cov_alpha10"]))
+            self.assertTrue(math.isfinite(agg_res["holm_primary_dedup_clean"]["P4"]["median_mondrian_abs_gap_alpha10"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -410,7 +410,7 @@ def evaluate_clinical_calibration_suite(
     dataset: str,
     vivli_priors_by_program: Dict[str, Dict[str, float]],
 ) -> Dict[str, Any]:
-    """Evaluate Wave 8D Platt + Bayes prior-odds + fixed-temp LSWC on native, canonical grid, and unpooled Vivli priors."""
+    """Evaluate Area 4B-v2 Platt + Bayes prior-odds + zero-oracle `nonempty_mondrian` conformal, plus prior-grid diagnostics."""
     yb = np.asarray(y_true, dtype=bool).ravel()
     pi_t1 = float(np.clip(np.mean(yb), 1e-4, 1.0 - 1e-4))
     t_3to1 = feat.sel_cal.asymmetric_cost_threshold(agg.PRIMARY_COST_RATIO)
@@ -423,26 +423,30 @@ def evaluate_clinical_calibration_suite(
     bayes_native_3to1 = agg.binary_metrics(yb, probs_native_bayes, threshold=t_3to1)
     bayes_native_5to1 = agg.binary_metrics(yb, probs_native_bayes, threshold=t_5to1)
 
-    # Fixed-temperature Mondrian & LSWC conformal at alpha in {0.05, 0.10, 0.20} on native T1 shift.
-    # Note: FixedTempConformalPredictor applies its internal PlattScaler to raw scores.
-    conformal_native: Dict[str, Any] = {}
-    for alpha in agg.CONFORMAL_ALPHAS:
-        m_r, m_s = conformal_obj.predict_sets(probs_raw, mode="mondrian", alpha_r=alpha, alpha_s=alpha)
-        l_r, l_s = conformal_obj.predict_sets(probs_raw, mode="lswc", alpha=alpha, pi_target=pi_t1)
-        key = f"a{int(round(alpha * 100)):02d}"
-        conformal_native[key] = {
-            "mondrian": _summarize_conformal_sets(yb, m_r, m_s),
-            "lswc": _summarize_conformal_sets(yb, l_r, l_s),
-        }
+    # Area 4B-v2 blind clinical conformal abstention (`nonempty_mondrian`, zero oracle `pi_t1 = mean(y_test)`).
+    # Guarantees `empty_rate == 0.0` identically via `{}` -> `{R, S}` conservative abstention.
+    conformal_native = feat.sel_cal.calibrate_clinical_conformal_v2(
+        probs_raw,
+        yb,
+        predictor=conformal_obj,
+        alphas=agg.CONFORMAL_ALPHAS,
+        include_asymmetric_clinical=True,
+    )
 
-    # 2. Canonical clinical prevalence grid {1%, 5%, 10%, 25%, 50%}
+    # 2. Canonical clinical prevalence grid {1%, 5%, 10%, 25%, 50%} (explicit diagnostic sweep)
     canonical_grid: Dict[str, Any] = {}
     for pi_t in agg.CANONICAL_PREVALENCE_GRID:
         p_shift = feat.sel_cal.bayes_prior_odds_shift(probs_platt, pi_train, pi_t)
         m_raw = agg.target_prevalence_ece_and_metrics(yb, probs_raw, probs_raw, pi_t1, pi_t, threshold=0.50)
         m_cal_3 = agg.target_prevalence_ece_and_metrics(yb, probs_platt, p_shift, pi_t1, pi_t, threshold=t_3to1)
         m_cal_5 = agg.target_prevalence_ece_and_metrics(yb, probs_platt, p_shift, pi_t1, pi_t, threshold=t_5to1)
-        l_r, l_s = conformal_obj.predict_sets(probs_raw, mode="lswc", alpha=agg.PRIMARY_ALPHA, pi_target=pi_t)
+        l_r, l_s = conformal_obj.predict_sets(
+            probs_raw,
+            mode="lswc",
+            alpha=agg.PRIMARY_ALPHA,
+            pi_target=pi_t,
+            allow_oracle_diagnostic=True,
+        )
         canonical_grid[f"pi_{int(round(pi_t * 100)):02d}pct"] = {
             "pi_target": pi_t,
             "raw_t050": m_raw,
@@ -461,7 +465,13 @@ def evaluate_clinical_calibration_suite(
         m_raw = agg.target_prevalence_ece_and_metrics(yb, probs_raw, probs_raw, pi_t1, pi_prog, threshold=0.50)
         m_cal_3 = agg.target_prevalence_ece_and_metrics(yb, probs_platt, p_shift, pi_t1, pi_prog, threshold=t_3to1)
         m_cal_5 = agg.target_prevalence_ece_and_metrics(yb, probs_platt, p_shift, pi_t1, pi_prog, threshold=t_5to1)
-        l_r, l_s = conformal_obj.predict_sets(probs_raw, mode="lswc", alpha=agg.PRIMARY_ALPHA, pi_target=pi_prog)
+        l_r, l_s = conformal_obj.predict_sets(
+            probs_raw,
+            mode="lswc",
+            alpha=agg.PRIMARY_ALPHA,
+            pi_target=pi_prog,
+            allow_oracle_diagnostic=True,
+        )
         vivli_by_program[prog] = {
             "pi_program_clsi": pi_prog,
             "raw_t050": m_raw,
@@ -1048,6 +1058,12 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         step8_cache_path.write_text(json.dumps(dataset_results, indent=2, sort_keys=True), encoding="utf-8")
 
     # 9. Quantitative MIC Evaluation (`P3`) via Native Audited Rust `grm learn --exp-mic --fold-file`
+    mic_arms_raw = getattr(args, "mic_arms", None)
+    mic_arms_list = (
+        [a.strip() for a in str(mic_arms_raw).split(",") if a.strip()]
+        if mic_arms_raw
+        else None
+    )
     mic_results = _run_native_rust_mic_t1(
         grm_bin,
         refit_root,
@@ -1064,6 +1080,7 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         train_amr_dir,
         t1_amr_dir,
         work_dir,
+        mic_arms=mic_arms_list,
     )
 
     out_doc = {
@@ -1524,6 +1541,36 @@ def _run_rev14_refit_and_predict(
     return preds
 
 
+DEFAULT_MIC_ARMS_V2: Tuple[str, ...] = (
+    "released",
+    "aft-amr",
+    "amr-plus-k31-resid",
+    "plate-clamped-sigma15-clip",
+    "censoradmet-auglag",
+    "oof-auglag-b1",
+)
+LEGACY_MIC_ARMS: Tuple[str, ...] = (
+    "released",
+    "aft-amr",
+    "amr-plus-k31-resid",
+    "plate-clamped-sigma15-clip",
+    "censoradmet-auglag",
+)
+
+
+def _resolve_mic_arms(mic_arms: Optional[Sequence[str]] = None) -> Tuple[str, ...]:
+    """Resolve requested `--exp-mic` arms, defaulting to Area 4B-v2 (`oof-auglag-b1` + legacy comparators)."""
+    if not mic_arms:
+        return DEFAULT_MIC_ARMS_V2
+    cleaned: List[str] = []
+    for raw in mic_arms:
+        for tok in str(raw).split(","):
+            name = tok.strip()
+            if name and name not in cleaned:
+                cleaned.append(name)
+    return tuple(cleaned) if cleaned else DEFAULT_MIC_ARMS_V2
+
+
 def _run_native_rust_mic_t1(
     grm_bin: Path,
     refit_root: Path,
@@ -1540,6 +1587,8 @@ def _run_native_rust_mic_t1(
     train_amr_dir: Path,
     t1_amr_dir: Path,
     work_dir: Path,
+    *,
+    mic_arms: Optional[Sequence[str]] = None,
 ) -> List[Dict[str, Any]]:
     """Run native audited Rust `grm learn --exp-mic --fold-file` on all scorable Block T1 MIC datasets."""
     eligible_mic_ds: List[Tuple[str, bool]] = []
@@ -1588,7 +1637,9 @@ def _run_native_rust_mic_t1(
             if gid and dr and rep_call in ("R", "S"):
                 precut_pheno_by_ds_gid[f"{species}__{dr}"][gid] = line
 
-    arms_arg = "released,aft-amr,amr-plus-k31-resid,plate-clamped-sigma15-clip,censoradmet-auglag"
+    resolved_arms = _resolve_mic_arms(mic_arms)
+    requested_arms = set(resolved_arms)
+    arms_arg = ",".join(resolved_arms)
     mic_summaries: List[Dict[str, Any]] = []
 
     for ds_id, is_primary_p3 in eligible_mic_ds:
@@ -1612,7 +1663,10 @@ def _run_native_rust_mic_t1(
         bp: Optional[int] = None
         sigma_aft = 1.0
         sigma_dual = 1.0
+        sigma_oof_b1 = 1.0
         dual_clin_disagreements = 0
+        oof_b1_clin_disagreements = 0
+        oof_b1_grouping: Optional[Dict[str, Any]] = None
 
         for ch_idx, start in enumerate(range(0, len(t1_clean), max_chunk)):
             chunk_pairs = t1_clean[start : start + max_chunk]
@@ -1751,15 +1805,49 @@ def _run_native_rust_mic_t1(
                             sigma_aft = float(f0["aft_amr"]["sigma"])
                         if isinstance(f0.get("plate_clamped_sigma15_clip"), dict) and f0["plate_clamped_sigma15_clip"].get("sigma"):
                             sigma_dual = float(f0["plate_clamped_sigma15_clip"]["sigma"])
+                        if isinstance(f0.get("oof_auglag_b1"), dict) and f0["oof_auglag_b1"].get("sigma"):
+                            sigma_oof_b1 = float(f0["oof_auglag_b1"]["sigma"])
+                            if isinstance(f0["oof_auglag_b1"].get("oof_grouping"), dict):
+                                oof_b1_grouping = dict(f0["oof_auglag_b1"]["oof_grouping"])
                     if isinstance(f0.get("plate_clamped_sigma15_clip"), dict):
                         dual_clin_disagreements += int(f0["plate_clamped_sigma15_clip"].get("clinical_disagreements_vs_latent", 0))
+                    if isinstance(f0.get("oof_auglag_b1"), dict):
+                        oof_b1_clin_disagreements += int(f0["oof_auglag_b1"].get("clinical_disagreements_vs_latent", 0))
             shutil.rmtree(ch_root, ignore_errors=True)
 
         if not all_tested:
             continue
         tested = all_tested
 
-        mic_summaries.append({
+        scored_arms: Dict[str, Any] = {
+            "median": agg.score_mic_predictions(tested, "median", sigma=1.0, breakpoint_step=bp),
+        }
+        if "released" in requested_arms:
+            scored_arms["released"] = agg.score_mic_predictions(tested, "released", sigma=1.0, breakpoint_step=bp)
+        if "aft-amr" in requested_arms:
+            scored_arms["aft_amr"] = agg.score_mic_predictions(tested, "aft_amr", sigma=sigma_aft, breakpoint_step=bp)
+        if "amr-plus-k31-resid" in requested_arms:
+            scored_arms["amr_plus_k31_resid"] = agg.score_mic_predictions(tested, "amr_plus_k31_resid", sigma=sigma_aft, breakpoint_step=bp)
+        if "plate-clamped-sigma15-clip" in requested_arms:
+            scored_arms["plate_clamped_sigma15_clip"] = agg.score_mic_predictions(
+                tested,
+                "plate_clamped_sigma15_clip",
+                latent_field="plate_clamped_sigma15_latent",
+                sigma=sigma_dual,
+                breakpoint_step=bp,
+            )
+        if "censoradmet-auglag" in requested_arms:
+            scored_arms["censoradmet_auglag"] = agg.score_mic_predictions(tested, "censoradmet_auglag", sigma=1.0, breakpoint_step=bp)
+        if "oof-auglag-b1" in requested_arms:
+            scored_arms["oof_auglag_b1"] = agg.score_mic_predictions(
+                tested,
+                "oof_auglag_b1",
+                latent_field="oof_auglag_b1_latent",
+                sigma=sigma_oof_b1,
+                breakpoint_step=bp,
+            )
+
+        mic_entry: Dict[str, Any] = {
             "dataset": ds_id,
             "species": species,
             "drug": drug_sl,
@@ -1768,21 +1856,14 @@ def _run_native_rust_mic_t1(
             "n_test_exact": sum(1 for t in tested if str(t.get("censor", "")).lower() == "exact"),
             "breakpoint_r_above": bp,
             "dual_head_clinical_disagreements": dual_clin_disagreements,
-            "arms": {
-                "released": agg.score_mic_predictions(tested, "released", sigma=1.0, breakpoint_step=bp),
-                "median": agg.score_mic_predictions(tested, "median", sigma=1.0, breakpoint_step=bp),
-                "aft_amr": agg.score_mic_predictions(tested, "aft_amr", sigma=sigma_aft, breakpoint_step=bp),
-                "amr_plus_k31_resid": agg.score_mic_predictions(tested, "amr_plus_k31_resid", sigma=sigma_aft, breakpoint_step=bp),
-                "plate_clamped_sigma15_clip": agg.score_mic_predictions(
-                    tested,
-                    "plate_clamped_sigma15_clip",
-                    latent_field="plate_clamped_sigma15_latent",
-                    sigma=sigma_dual,
-                    breakpoint_step=bp,
-                ),
-                "censoradmet_auglag": agg.score_mic_predictions(tested, "censoradmet_auglag", sigma=1.0, breakpoint_step=bp),
-            },
-        })
+            "arms": scored_arms,
+        }
+        if "oof-auglag-b1" in requested_arms:
+            mic_entry["oof_auglag_b1_sigma"] = sigma_oof_b1
+            mic_entry["oof_auglag_b1_clinical_disagreements"] = oof_b1_clin_disagreements
+            if oof_b1_grouping is not None:
+                mic_entry["oof_auglag_b1_grouping"] = oof_b1_grouping
+        mic_summaries.append(mic_entry)
 
     return mic_summaries
 
@@ -1818,6 +1899,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--disable-block2-1se-guard",
         action="store_true",
         help="Opt-in legacy unguarded Block 2 admission (default: Area 4B-v2 1-SE inner-CV guard)",
+    )
+    ap.add_argument(
+        "--mic-arms",
+        default=None,
+        help=(
+            "Comma-separated `--exp-mic` arms to evaluate "
+            "(default: Area 4B-v2 `oof-auglag-b1` plus legacy comparison arms)"
+        ),
     )
     ap.add_argument("--allow-synthetic-hashes", action="store_true")
     args = ap.parse_args(argv)

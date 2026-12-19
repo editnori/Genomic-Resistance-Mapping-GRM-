@@ -738,26 +738,55 @@ def aggregate_species_reports(
             })
 
             if cal:
-                c10 = cal.get("conformal_native", {}).get("a10", {})
-                cal_native.append({
-                    "dataset": ds_id,
-                    "species": sp,
-                    "pi_train": cal.get("pi_train"),
-                    "pi_t1": cal.get("pi_t1"),
-                    "ece_raw": cal.get("raw_050", {}).get("ece"),
-                    "ece_platt_bayes": cal.get("platt_bayes_native_3to1", {}).get("ece"),
-                    "vme_3to1": cal.get("platt_bayes_native_3to1", {}).get("vme"),
-                    "me_3to1": cal.get("platt_bayes_native_3to1", {}).get("me"),
-                    "ppv_3to1": cal.get("platt_bayes_native_3to1", {}).get("ppv"),
-                    "npv_3to1": cal.get("platt_bayes_native_3to1", {}).get("npv"),
-                    "vme_5to1": cal.get("platt_bayes_native_5to1", {}).get("vme"),
-                    "lswc_cov_a10": c10.get("lswc", {}).get("marginal_cov"),
-                    "mondrian_cov_r_a10": c10.get("mondrian", {}).get("cov_r"),
-                    "mondrian_cov_s_a10": c10.get("mondrian", {}).get("cov_s"),
-                    "mondrian_abs_gap_a10": c10.get("mondrian", {}).get("mondrian_abs_gap"),
-                    "lswc_singleton_a10": c10.get("lswc", {}).get("singleton_rate"),
-                    "lswc_abstain_a10": c10.get("lswc", {}).get("abstention_rate"),
-                })
+                cn = cal.get("conformal_native", {})
+                if isinstance(cn, dict) and ("by_alpha" in cn or "policy" in cn):
+                    a10_v2 = cn.get("by_alpha", {}).get("a10", {}).get("nonempty_mondrian") or cn
+                    cal_native.append({
+                        "dataset": ds_id,
+                        "species": sp,
+                        "pi_train": cal.get("pi_train"),
+                        "pi_t1": cal.get("pi_t1"),
+                        "ece_raw": cal.get("raw_050", {}).get("ece"),
+                        "ece_platt_bayes": cal.get("platt_bayes_native_3to1", {}).get("ece"),
+                        "vme_3to1": cal.get("platt_bayes_native_3to1", {}).get("vme"),
+                        "me_3to1": cal.get("platt_bayes_native_3to1", {}).get("me"),
+                        "ppv_3to1": cal.get("platt_bayes_native_3to1", {}).get("ppv"),
+                        "npv_3to1": cal.get("platt_bayes_native_3to1", {}).get("npv"),
+                        "vme_5to1": cal.get("platt_bayes_native_5to1", {}).get("vme"),
+                        "lswc_cov_a10": a10_v2.get("coverage"),
+                        "mondrian_cov_r_a10": a10_v2.get("cov_r"),
+                        "mondrian_cov_s_a10": a10_v2.get("cov_s"),
+                        "mondrian_abs_gap_a10": a10_v2.get("class_gap"),
+                        "lswc_singleton_a10": a10_v2.get("singleton_rate"),
+                        "lswc_abstain_a10": a10_v2.get("abstain_rate"),
+                        "conformal_empty_rate_a10": a10_v2.get("empty_rate"),
+                        "conformal_vme_called_a10": a10_v2.get("vme_called"),
+                        "conformal_me_called_a10": a10_v2.get("me_called"),
+                    })
+                else:
+                    c10 = cn.get("a10", {})
+                    cal_native.append({
+                        "dataset": ds_id,
+                        "species": sp,
+                        "pi_train": cal.get("pi_train"),
+                        "pi_t1": cal.get("pi_t1"),
+                        "ece_raw": cal.get("raw_050", {}).get("ece"),
+                        "ece_platt_bayes": cal.get("platt_bayes_native_3to1", {}).get("ece"),
+                        "vme_3to1": cal.get("platt_bayes_native_3to1", {}).get("vme"),
+                        "me_3to1": cal.get("platt_bayes_native_3to1", {}).get("me"),
+                        "ppv_3to1": cal.get("platt_bayes_native_3to1", {}).get("ppv"),
+                        "npv_3to1": cal.get("platt_bayes_native_3to1", {}).get("npv"),
+                        "vme_5to1": cal.get("platt_bayes_native_5to1", {}).get("vme"),
+                        "lswc_cov_a10": c10.get("lswc", {}).get("marginal_cov"),
+                        "mondrian_cov_r_a10": c10.get("mondrian", {}).get("cov_r"),
+                        "mondrian_cov_s_a10": c10.get("mondrian", {}).get("cov_s"),
+                        "mondrian_abs_gap_a10": c10.get("mondrian", {}).get("mondrian_abs_gap"),
+                        "lswc_singleton_a10": c10.get("lswc", {}).get("singleton_rate"),
+                        "lswc_abstain_a10": c10.get("lswc", {}).get("abstention_rate"),
+                        "conformal_empty_rate_a10": c10.get("mondrian", {}).get("empty_rate"),
+                        "conformal_vme_called_a10": None,
+                        "conformal_me_called_a10": None,
+                    })
                 for prog, pobj in sorted(cal.get("vivli_unpooled_by_program", {}).items()):
                     vivli_rows.append({
                         "program": prog,
@@ -777,8 +806,14 @@ def aggregate_species_reports(
             rel = arms.get("released", {})
             dual = arms.get("plate_clamped_sigma15_clip", {})
             auglag = arms.get("censoradmet_auglag", {})
+            oof_b1 = arms.get("oof_auglag_b1", {})
             aft_amr = arms.get("aft_amr", {})
             resid = arms.get("amr_plus_k31_resid", {})
+            primary_arm = (
+                oof_b1
+                if (oof_b1.get("interval_nll") is not None and math.isfinite(float(oof_b1["interval_nll"])))
+                else dual
+            )
             mrow = {
                 "dataset": str(m["dataset"]),
                 "species": sp,
@@ -791,11 +826,17 @@ def aggregate_species_reports(
                 "released_mic_ea_exact": rel.get("ea_exact"),
                 "released_mic_ea_all": rel.get("ea_all"),
                 "released_mic_vme": rel.get("vme"),
-                "area4b_mic_nll": dual.get("interval_nll"),
-                "area4b_mic_ca": dual.get("ca"),
-                "area4b_mic_ea_exact": dual.get("ea_exact"),
-                "area4b_mic_ea_all": dual.get("ea_all"),
-                "area4b_mic_vme": dual.get("vme"),
+                "area4b_mic_nll": primary_arm.get("interval_nll"),
+                "area4b_mic_ca": primary_arm.get("ca"),
+                "area4b_mic_ea_exact": primary_arm.get("ea_exact"),
+                "area4b_mic_ea_all": primary_arm.get("ea_all"),
+                "area4b_mic_vme": primary_arm.get("vme"),
+                "oof_auglag_b1_mic_nll": oof_b1.get("interval_nll"),
+                "oof_auglag_b1_mic_ca": oof_b1.get("ca"),
+                "oof_auglag_b1_mic_ea_exact": oof_b1.get("ea_exact"),
+                "oof_auglag_b1_mic_ea_all": oof_b1.get("ea_all"),
+                "oof_auglag_b1_mic_vme": oof_b1.get("vme"),
+                "plate_clamped_mic_nll": dual.get("interval_nll"),
                 "auglag_mic_nll": auglag.get("interval_nll"),
                 "auglag_mic_ca": auglag.get("ca"),
                 "auglag_mic_ea_exact": auglag.get("ea_exact"),

@@ -15,9 +15,11 @@ from pathlib import Path
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO / "scripts"))
+REGULATORY_SCRIPTS_DIR = REPO / "scripts" / "regulatory"
+if str(REGULATORY_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(REGULATORY_SCRIPTS_DIR))
 
-from regulatory.reg7c_strict import (  # noqa: E402
+from reg7c_strict import (  # noqa: E402
     CONSENSUS_MINORITY_MAX,
     CORE_PRESENCE_MIN,
     FoldSafeConsensusOrientator,
@@ -27,7 +29,7 @@ from regulatory.reg7c_strict import (  # noqa: E402
     porin_loop_fs_guard,
     validate_reg7c_schema,
 )
-from regulatory.snp_grm_sieve import (  # noqa: E402
+from snp_grm_sieve import (  # noqa: E402
     FourGateConfig,
     build_low_rank_snp_grm,
     fit_lmm_reml,

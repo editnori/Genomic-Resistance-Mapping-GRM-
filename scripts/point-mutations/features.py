@@ -1459,7 +1459,12 @@ def _validate_npy_header(
             elif version == (2, 0):
                 shape, fortran_order, dtype = np_format.read_array_header_2_0(hdr_buf)
             elif version == (3, 0):
-                shape, fortran_order, dtype = np_format._read_array_header(hdr_buf, version=(3, 0))
+                reader = getattr(np_format, "_read_array_header", None)
+                if reader is None:
+                    reader = np_format.read_array_header_2_0.__globals__.get("_read_array_header")
+                if reader is None:
+                    raise FeatureError("values_npy uses an unsupported .npy format version")
+                shape, fortran_order, dtype = reader(hdr_buf, version=(3, 0))
             else:
                 raise FeatureError("values_npy uses an unsupported .npy format version")
             header_end_pos = hdr_buf.tell()
