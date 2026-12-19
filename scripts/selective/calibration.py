@@ -1,10 +1,21 @@
-"""Wave 8D opt-in clinical probability calibration, Bayes prior-odds shift,
-asymmetric clinical cost thresholding, and fixed-temperature Mondrian +
-Label-Shift Weighted Conformal (LSWC) set predictor.
+"""Wave 8D / Area 4B-v2 opt-in clinical probability calibration, Bayes prior-odds
+shift, asymmetric clinical cost thresholding, and fixed-temperature conformal
+set prediction (`nonempty_mondrian` default + quarantined oracle-diagnostic LSWC).
 
 All calibration parameters are fitted strictly on outer training fold out-of-fold
 scores `T_f` (zero reads from outer test fold `E_f`), and Mash-distance deferral
 is explicitly disabled for probabilistic learners per Wave 8D / Area 4B rules.
+
+Area 4B-v2 Conformal Policy (grounded in Wave 11 Phase 1 `11A-2`):
+- Default policy: `nonempty_mondrian` (`{}` -> `{R, S}` conservative abstention
+  guarantee so `empty_rate == 0.0` identically, using zero test prevalence).
+- Presets: standard symmetric (`alpha_r=0.10, alpha_s=0.10`) and optional
+  asymmetric clinical risk (`alpha_r=0.05, alpha_s=0.10`).
+- Oracle-prevalence LSWC (`pi_target` supplied externally) is quarantined behind
+  `allow_oracle_diagnostic=True` so blind clinical scoring can never accidentally
+  leak test prevalence `mean(y_test)`.
+- `online_aci_mondrian` is explicitly NOT enabled (`NO-GO` in Wave 11 Phase 1
+  due to `-21.8 pp` singleton call-rate collapse).
 """
 
 from __future__ import annotations
@@ -13,15 +24,27 @@ import hashlib
 import json
 import math
 from dataclasses import dataclass
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 
 CALIBRATION_SCHEMA = "grm-selective-cal-v1"
+CALIBRATION_SCHEMA_V2 = "grm-selective-cal-v2"
 PROB_CLIP_EPS = 1e-6
 PRIMARY_CLINICAL_COST_RATIO = 3.0   # C_FN : C_FP = 3:1 -> t* = 0.25
 HIGH_ACUITY_COST_RATIO = 5.0        # C_FN : C_FP = 5:1 -> t* = 1/6 ~= 0.1667
 MASH_DEFERRAL_DISABLED_FOR_PROBABILISTIC = True
+
+# Area 4B-v2 Conformal Defaults & Clinical Risk Presets
+DEFAULT_CONFORMAL_MODE = "nonempty_mondrian"
+DEFAULT_CONFORMAL_ALPHA = 0.10
+SYMMETRIC_CONFORMAL_ALPHAS: Tuple[float, float] = (0.10, 0.10)
+ASYMMETRIC_CLINICAL_CONFORMAL_ALPHAS: Tuple[float, float] = (0.05, 0.10)
+CONFORMAL_RISK_PRESETS: Dict[str, Tuple[float, float]] = {
+    "symmetric": SYMMETRIC_CONFORMAL_ALPHAS,
+    "asymmetric_clinical": ASYMMETRIC_CLINICAL_CONFORMAL_ALPHAS,
+}
+ONLINE_ACI_DEFAULT_ENABLED = False
 
 
 def _clip_prob(p: np.ndarray, eps: float = PROB_CLIP_EPS) -> np.ndarray:
@@ -227,6 +250,69 @@ def lswc_weighted_quantile(
     return None
 
 
+def apply_nonempty_conformal_guard(
+    in_r: np.ndarray,
+    in_s: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Map empty conformal prediction sets `{}` to conservative abstention `{R, S}`.
+
+    Preserves singletons `{R}`, `{S}` and abstention sets `{R, S}` verbatim while
+    guaranteeing `empty_rate == 0.0` identically without using test prevalence.
+    """
+    inc_r = np.asarray(in_r, dtype=bool).copy()
+    inc_s = np.asarray(in_s, dtype=bool).copy()
+    if inc_r.shape != inc_s.shape:
+        raise ValueError(f"in_r and in_s must have matching shapes, got {inc_r.shape} vs {inc_s.shape}")
+    empty = (~inc_r) & (~inc_s)
+    if np.any(empty):
+        inc_r[empty] = True
+        inc_s[empty] = True
+    return inc_r, inc_s
+
+
+def resolve_conformal_alphas(
+    *,
+    preset: Optional[str] = None,
+    alpha: Optional[float] = None,
+    alpha_r: Optional[float] = None,
+    alpha_s: Optional[float] = None,
+) -> Tuple[float, float, str]:
+    """Resolve class-conditional `(alpha_r, alpha_s, preset_name)` for Mondrian conformal sets."""
+    if preset is not None:
+        if alpha is not None or alpha_r is not None or alpha_s is not None:
+            raise ValueError("Cannot combine `preset` with explicit `alpha`, `alpha_r`, or `alpha_s`.")
+        if preset in ("online_aci", "online_aci_mondrian"):
+            raise ValueError(
+                f"Conformal preset {preset!r} is disabled (NO-GO in Wave 11 Phase 1 due to "
+                "-21.8 pp singleton call-rate collapse); use 'symmetric' or 'asymmetric_clinical'."
+            )
+        if preset not in CONFORMAL_RISK_PRESETS:
+            raise ValueError(
+                f"Unknown conformal preset {preset!r}; expected one of {sorted(CONFORMAL_RISK_PRESETS)}."
+            )
+        ar, as_ = CONFORMAL_RISK_PRESETS[preset]
+        return float(ar), float(as_), str(preset)
+
+    if alpha_r is not None or alpha_s is not None:
+        fallback = DEFAULT_CONFORMAL_ALPHA if alpha is None else float(alpha)
+        ar = fallback if alpha_r is None else float(alpha_r)
+        as_ = fallback if alpha_s is None else float(alpha_s)
+        name = "custom"
+    elif alpha is not None:
+        ar = float(alpha)
+        as_ = float(alpha)
+        name = "symmetric" if abs(ar - DEFAULT_CONFORMAL_ALPHA) <= 1e-15 else "custom"
+    else:
+        ar, as_ = SYMMETRIC_CONFORMAL_ALPHAS
+        name = "symmetric"
+
+    if not (math.isfinite(ar) and 0.0 < ar < 1.0):
+        raise ValueError(f"alpha_r must be finite and lie in (0, 1), got {ar}")
+    if not (math.isfinite(as_) and 0.0 < as_ < 1.0):
+        raise ValueError(f"alpha_s must be finite and lie in (0, 1), got {as_}")
+    return ar, as_, name
+
+
 @dataclass(frozen=True)
 class ConformalSetSummary:
     """Aggregate zero-ID summary of a conformal prediction set evaluation."""
@@ -241,16 +327,53 @@ class ConformalSetSummary:
     vme_called: Optional[float]
     me_called: Optional[float]
     mash_deferral_disabled: bool = MASH_DEFERRAL_DISABLED_FOR_PROBABILISTIC
+    cov_r: Optional[float] = None
+    cov_s: Optional[float] = None
+    class_gap: Optional[float] = None
+    mode: str = DEFAULT_CONFORMAL_MODE
+    alpha_r: Optional[float] = None
+    alpha_s: Optional[float] = None
+
+    @property
+    def abstain_rate(self) -> float:
+        """Fraction of isolates receiving conservative `{R, S}` abstention."""
+        return self.abstention_both_rate
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serialize side-by-side coverage, singleton call rate, and clinical error metrics."""
+        return {
+            "n": self.n,
+            "mode": self.mode,
+            "alpha_r": self.alpha_r,
+            "alpha_s": self.alpha_s,
+            "coverage": self.set_coverage,
+            "cov_r": self.cov_r,
+            "cov_s": self.cov_s,
+            "class_gap": self.class_gap,
+            "empty_rate": self.empty_rate,
+            "singleton_rate": self.singleton_rate,
+            "abstain_rate": self.abstain_rate,
+            "vme_called": self.vme_called,
+            "me_called": self.me_called,
+            "vme_all": self.vme_all,
+            "me_all": self.me_all,
+            "mash_deferral_disabled": self.mash_deferral_disabled,
+        }
 
 
 class FixedTempConformalPredictor:
-    """Fold-safe fixed-temperature Platt + Mondrian & LSWC conformal set predictor.
+    """Fold-safe fixed-temperature Platt + non-empty Mondrian & LSWC conformal set predictor.
 
     Fits a fixed-temperature `PlattScaler` on `T_f` out-of-fold scores, caches
     the training nonconformity scores `(1 - p_cal)` for resistant and `p_cal` for
     susceptible isolates, and predicts either:
-    - Class-conditional Mondrian sets at `(alpha_r, alpha_s)`, OR
-    - Target-prevalence Label-Shift Weighted Conformal (`LSWC`) sets at `(alpha, pi_target)`.
+    - Default `nonempty_mondrian`: class-conditional Mondrian sets at `(alpha_r, alpha_s)`
+      with `{}` -> `{R, S}` conservative abstention guarantee (`empty_rate == 0.0`,
+      zero test prevalence),
+    - Legacy `mondrian` / `legacy_mondrian`: raw class-conditional Mondrian sets
+      retained only for ablation comparisons against the legacy empty-set bug, OR
+    - `lswc` / `nonempty_lswc`: Label-Shift Weighted Conformal (`LSWC`), where any
+      external `pi_target` is strictly quarantined behind `allow_oracle_diagnostic=True`.
     """
 
     def __init__(self, *, reg: float = 1e-4) -> None:
@@ -279,13 +402,36 @@ class FixedTempConformalPredictor:
         q_s = lswc_weighted_quantile(self.nc_s_, np.ones_like(self.nc_s_), alpha_s, test_weight=1.0)
         return q_r, q_s
 
-    def lswc_thresholds(self, alpha: float, pi_target: float) -> Tuple[Optional[float], Optional[float]]:
-        """Class-weighted LSWC quantiles `(q_if_R, q_if_S)` for target prevalence `pi_target`."""
+    def lswc_thresholds(
+        self,
+        alpha: float,
+        pi_target: Optional[float] = None,
+        *,
+        allow_oracle_diagnostic: bool = False,
+    ) -> Tuple[Optional[float], Optional[float]]:
+        """Class-weighted LSWC quantiles `(q_if_R, q_if_S)`.
+
+        Passing an explicit `pi_target` (e.g., `mean(y_test)` or any external target
+        prevalence) requires `allow_oracle_diagnostic=True`; otherwise a `ValueError`
+        is raised so blind clinical scoring can never accidentally leak test prevalence.
+        """
         if not self.fitted_ or self.nc_all_ is None or self.y_all_ is None:
             raise RuntimeError("FixedTempConformalPredictor must be fitted first")
+        if pi_target is not None:
+            if not allow_oracle_diagnostic:
+                raise ValueError(
+                    "Passing target/test prevalence `pi_target` to LSWC is quarantined as an "
+                    "oracle diagnostic; pass `allow_oracle_diagnostic=True` explicitly "
+                    "(blind clinical scoring must use `mode='nonempty_mondrian'` with zero test prevalence)."
+                )
+            pt = float(pi_target)
+            if not (math.isfinite(pt) and 0.0 < pt < 1.0):
+                raise ValueError(f"pi_target must be finite and lie in (0, 1), got {pi_target}")
+        else:
+            pt = self.scaler.pi_train_
         pi_s = self.scaler.pi_train_
-        w1 = float(pi_target) / pi_s
-        w0 = (1.0 - float(pi_target)) / (1.0 - pi_s)
+        w1 = pt / pi_s
+        w0 = (1.0 - pt) / (1.0 - pi_s)
         weights = np.where(self.y_all_ == 1, w1, w0)
         q_if_r = lswc_weighted_quantile(self.nc_all_, weights, alpha, test_weight=w1)
         q_if_s = lswc_weighted_quantile(self.nc_all_, weights, alpha, test_weight=w0)
@@ -295,41 +441,118 @@ class FixedTempConformalPredictor:
         self,
         scores_test: np.ndarray,
         *,
-        mode: str = "mondrian",
-        alpha_r: float = 0.05,
-        alpha_s: float = 0.05,
-        alpha: float = 0.05,
+        mode: str = DEFAULT_CONFORMAL_MODE,
+        alpha_r: Optional[float] = None,
+        alpha_s: Optional[float] = None,
+        alpha: Optional[float] = None,
+        preset: Optional[str] = None,
         pi_target: Optional[float] = None,
+        allow_oracle_diagnostic: bool = False,
     ) -> Tuple[np.ndarray, np.ndarray]:
-        """Return boolean inclusion arrays `(in_R, in_S)` for each test sample."""
+        """Return boolean inclusion arrays `(in_R, in_S)` for each test sample.
+
+        Defaults to Area 4B-v2 `mode='nonempty_mondrian'` (`alpha_r=0.10, alpha_s=0.10`),
+        mapping any empty set `{}` to conservative `{R, S}` abstention (`empty_rate == 0.0`)
+        with zero test-prevalence dependence.
+        """
         if not self.fitted_:
             raise RuntimeError("FixedTempConformalPredictor must be fitted first")
+        if mode in ("online_aci", "online_aci_mondrian"):
+            raise ValueError(
+                f"Conformal mode {mode!r} is disabled (NO-GO in Wave 11 Phase 1 due to "
+                "-21.8 pp singleton call-rate collapse); use 'nonempty_mondrian'."
+            )
+        if pi_target is not None and not allow_oracle_diagnostic:
+            raise ValueError(
+                "Passing target/test prevalence `pi_target` without `allow_oracle_diagnostic=True` "
+                "is forbidden to prevent oracle prevalence leakage into blind clinical scoring."
+            )
+
         p_cal = self.scaler.transform(scores_test)
         nc_r_test = 1.0 - p_cal
         nc_s_test = p_cal
-        if mode == "mondrian":
-            q_r, q_s = self.mondrian_thresholds(alpha_r, alpha_s)
-        elif mode == "lswc":
-            pt = self.scaler.pi_train_ if pi_target is None else float(pi_target)
-            q_r, q_s = self.lswc_thresholds(alpha, pt)
+
+        if mode in ("nonempty_mondrian", "mondrian", "legacy_mondrian"):
+            if pi_target is not None:
+                raise ValueError(
+                    f"Mode {mode!r} is strictly prevalence-free and does not accept `pi_target`."
+                )
+            ar, as_, _ = resolve_conformal_alphas(
+                preset=preset,
+                alpha=alpha,
+                alpha_r=alpha_r,
+                alpha_s=alpha_s,
+            )
+            q_r, q_s = self.mondrian_thresholds(ar, as_)
+            enforce_nonempty = mode == "nonempty_mondrian"
+        elif mode in ("lswc", "nonempty_lswc"):
+            if preset is not None or alpha_r is not None or alpha_s is not None:
+                raise ValueError(
+                    f"Mode {mode!r} accepts a single marginal `alpha` only; "
+                    "use `mode='nonempty_mondrian'` for class-conditional `(alpha_r, alpha_s)` presets."
+                )
+            a_eff = DEFAULT_CONFORMAL_ALPHA if alpha is None else float(alpha)
+            q_r, q_s = self.lswc_thresholds(
+                a_eff,
+                pi_target=pi_target,
+                allow_oracle_diagnostic=allow_oracle_diagnostic,
+            )
+            enforce_nonempty = mode == "nonempty_lswc"
         else:
-            raise ValueError(f"Unsupported conformal mode {mode!r}; expected 'mondrian' or 'lswc'")
+            raise ValueError(
+                f"Unsupported conformal mode {mode!r}; expected 'nonempty_mondrian', "
+                "'mondrian', 'legacy_mondrian', 'lswc', or 'nonempty_lswc'"
+            )
 
         in_r = np.ones_like(nc_r_test, dtype=bool) if q_r is None else (nc_r_test <= q_r + 1e-15)
         in_s = np.ones_like(nc_s_test, dtype=bool) if q_s is None else (nc_s_test <= q_s + 1e-15)
+        if enforce_nonempty:
+            in_r, in_s = apply_nonempty_conformal_guard(in_r, in_s)
         return in_r, in_s
 
     def evaluate_sets(
         self,
         scores_test: np.ndarray,
         y_test: np.ndarray,
-        **kwargs,
+        *,
+        mode: str = DEFAULT_CONFORMAL_MODE,
+        alpha_r: Optional[float] = None,
+        alpha_s: Optional[float] = None,
+        alpha: Optional[float] = None,
+        preset: Optional[str] = None,
+        pi_target: Optional[float] = None,
+        allow_oracle_diagnostic: bool = False,
     ) -> ConformalSetSummary:
         y = (np.asarray(y_test).ravel() > 0.5).astype(np.int8)
-        in_r, in_s = self.predict_sets(scores_test, **kwargs)
+        in_r, in_s = self.predict_sets(
+            scores_test,
+            mode=mode,
+            alpha_r=alpha_r,
+            alpha_s=alpha_s,
+            alpha=alpha,
+            preset=preset,
+            pi_target=pi_target,
+            allow_oracle_diagnostic=allow_oracle_diagnostic,
+        )
+        in_r = np.asarray(in_r, dtype=bool).ravel()
+        in_s = np.asarray(in_s, dtype=bool).ravel()
         n = int(y.size)
         if n == 0:
             raise ValueError("y_test must be non-empty")
+        if in_r.size != n or in_s.size != n:
+            raise ValueError("scores_test and y_test must have equal length")
+
+        if mode in ("nonempty_mondrian", "mondrian", "legacy_mondrian"):
+            eff_ar, eff_as, _ = resolve_conformal_alphas(
+                preset=preset,
+                alpha=alpha,
+                alpha_r=alpha_r,
+                alpha_s=alpha_s,
+            )
+        else:
+            a_eff = DEFAULT_CONFORMAL_ALPHA if alpha is None else float(alpha)
+            eff_ar, eff_as = a_eff, a_eff
+
         both = in_r & in_s
         empty = (~in_r) & (~in_s)
         singleton_r = in_r & (~in_s)
@@ -339,6 +562,10 @@ class FixedTempConformalPredictor:
         covered = np.where(y == 1, in_r, in_s)
         n_r = int((y == 1).sum())
         n_s = int((y == 0).sum())
+        cov_r = float(covered[y == 1].mean()) if n_r > 0 else None
+        cov_s = float(covered[y == 0].mean()) if n_s > 0 else None
+        class_gap = abs(cov_r - cov_s) if (cov_r is not None and cov_s is not None) else None
+
         fn = int((singleton_s & (y == 1)).sum())
         fp = int((singleton_r & (y == 0)).sum())
         called_r = int((singleton & (y == 1)).sum())
@@ -354,6 +581,12 @@ class FixedTempConformalPredictor:
             me_all=float(fp) / float(max(n_s, 1)),
             vme_called=(float(fn) / float(called_r)) if called_r > 0 else None,
             me_called=(float(fp) / float(called_s)) if called_s > 0 else None,
+            cov_r=cov_r,
+            cov_s=cov_s,
+            class_gap=class_gap,
+            mode=mode,
+            alpha_r=eff_ar,
+            alpha_s=eff_as,
         )
 
     def state_fingerprint(self) -> str:
@@ -367,3 +600,142 @@ class FixedTempConformalPredictor:
             "nc_s_sha256": hashlib.sha256(np.round(self.nc_s_, 10).tobytes()).hexdigest(),
         }
         return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def calibrate_clinical_conformal_v2(
+    scores_test: np.ndarray,
+    y_test: np.ndarray,
+    *,
+    predictor: Optional[FixedTempConformalPredictor] = None,
+    oof_scores_train: Optional[np.ndarray] = None,
+    y_train: Optional[np.ndarray] = None,
+    mode: str = DEFAULT_CONFORMAL_MODE,
+    preset: Optional[str] = None,
+    alpha: Optional[float] = None,
+    alpha_r: Optional[float] = None,
+    alpha_s: Optional[float] = None,
+    alphas: Optional[Sequence[float]] = None,
+    include_asymmetric_clinical: bool = False,
+    pi_target: Optional[float] = None,
+    allow_oracle_diagnostic: bool = False,
+    reg: float = 1e-4,
+) -> Dict[str, Any]:
+    """Area 4B-v2 drop-in clinical conformal evaluation entry point.
+
+    Defaults to zero-oracle `nonempty_mondrian` (`alpha_r=0.10, alpha_s=0.10`,
+    guaranteeing `empty_rate == 0.0` identically via `{}` -> `{R, S}`) and always
+    reports `coverage`, per-class coverage (`cov_r`, `cov_s`, `class_gap`),
+    `empty_rate`, `singleton_rate`, `abstain_rate`, `vme_called`, and `me_called`
+    side-by-side (per Opus §2.3 — never reporting coverage without singleton call rate).
+
+    Parameters
+    ----------
+    scores_test, y_test:
+        Held-out test scores and binary resistance labels (labels are used strictly
+        for post-hoc metric accounting, NEVER for fitting thresholds or prevalence).
+    predictor:
+        Optional pre-fitted `FixedTempConformalPredictor`. Mutually exclusive with
+        `(oof_scores_train, y_train)`.
+    oof_scores_train, y_train:
+        Outer training fold OOF scores and binary labels used to fit a fresh
+        `FixedTempConformalPredictor` strictly on `T_f`.
+    mode:
+        Conformal policy, defaulting to `'nonempty_mondrian'`. `'online_aci_mondrian'`
+        is explicitly rejected (NO-GO in Wave 11 Phase 1).
+    preset:
+        Optional risk preset: `'symmetric'` (`0.10, 0.10`) or `'asymmetric_clinical'`
+        (`alpha_r=0.05, alpha_s=0.10`).
+    alphas:
+        Optional sequence of symmetric significance levels (e.g. `(0.05, 0.10, 0.20)`)
+        evaluated under `mode` and returned under `'by_alpha'`.
+    include_asymmetric_clinical:
+        When `True`, also evaluates the optional asymmetric clinical risk preset
+        (`alpha_r=0.05, alpha_s=0.10`) under `'asymmetric_clinical'`.
+    pi_target, allow_oracle_diagnostic:
+        Quarantined oracle-prevalence LSWC parameters. Passing `pi_target` without
+        `allow_oracle_diagnostic=True` raises `ValueError`.
+    """
+    if pi_target is not None and not allow_oracle_diagnostic:
+        raise ValueError(
+            "Passing target/test prevalence `pi_target` to calibrate_clinical_conformal_v2 "
+            "without `allow_oracle_diagnostic=True` is forbidden; blind clinical scoring "
+            "must use `nonempty_mondrian` with zero test prevalence."
+        )
+
+    if predictor is not None:
+        if oof_scores_train is not None or y_train is not None:
+            raise ValueError("Pass either `predictor` OR `(oof_scores_train, y_train)`, not both.")
+        if not predictor.fitted_:
+            raise RuntimeError("Provided `predictor` must already be fitted.")
+        pred = predictor
+    else:
+        if oof_scores_train is None or y_train is None:
+            raise ValueError("Must supply either a fitted `predictor` or `(oof_scores_train, y_train)`.")
+        pred = FixedTempConformalPredictor(reg=reg).fit(oof_scores_train, y_train)
+
+    summary = pred.evaluate_sets(
+        scores_test,
+        y_test,
+        mode=mode,
+        alpha_r=alpha_r,
+        alpha_s=alpha_s,
+        alpha=alpha,
+        preset=preset,
+        pi_target=pi_target,
+        allow_oracle_diagnostic=allow_oracle_diagnostic,
+    )
+
+    if mode in ("nonempty_mondrian", "mondrian", "legacy_mondrian"):
+        _, _, resolved_preset = resolve_conformal_alphas(
+            preset=preset,
+            alpha=alpha,
+            alpha_r=alpha_r,
+            alpha_s=alpha_s,
+        )
+    else:
+        resolved_preset = "lswc_oracle_diagnostic" if pi_target is not None else "lswc_blind"
+
+    result: Dict[str, Any] = {
+        "schema": CALIBRATION_SCHEMA_V2,
+        "policy": mode,
+        "preset": resolved_preset,
+        "oracle_prevalence_used": bool(pi_target is not None),
+        "online_aci_enabled": ONLINE_ACI_DEFAULT_ENABLED,
+        "predictor_fingerprint": pred.state_fingerprint(),
+        **summary.to_dict(),
+    }
+
+    if include_asymmetric_clinical:
+        asym_mode = mode if mode in ("nonempty_mondrian", "mondrian", "legacy_mondrian") else DEFAULT_CONFORMAL_MODE
+        asym_summary = pred.evaluate_sets(
+            scores_test,
+            y_test,
+            mode=asym_mode,
+            preset="asymmetric_clinical",
+        )
+        result["asymmetric_clinical"] = {
+            "policy": asym_mode,
+            "preset": "asymmetric_clinical",
+            "oracle_prevalence_used": False,
+            **asym_summary.to_dict(),
+        }
+
+    if alphas is not None:
+        by_alpha: Dict[str, Any] = {}
+        for a in alphas:
+            a_val = float(a)
+            key = f"a{int(round(a_val * 100)):02d}"
+            s_a = pred.evaluate_sets(
+                scores_test,
+                y_test,
+                mode=mode,
+                alpha=a_val,
+                pi_target=pi_target,
+                allow_oracle_diagnostic=allow_oracle_diagnostic,
+            )
+            by_alpha[key] = {
+                mode: s_a.to_dict(),
+            }
+        result["by_alpha"] = by_alpha
+
+    return result
