@@ -244,6 +244,359 @@ class TestBlockT1FeaturesLeakageAndControls(unittest.TestCase):
             self.assertEqual(feat.evaluate_catalog_rule(rows, "mycobacterium_tuberculosis", "isoniazid"), 1)
             self.assertEqual(feat.evaluate_catalog_rule(rows, "mycobacterium_tuberculosis", "pyrazinamide"), 0)
 
+    def test_tbprofiler_mtb_who_v2_fq_linezolid_nicotinamide_rules(self) -> None:
+        """MTB WHO-v2 fluoroquinolone, linezolid, nicotinamide, rifamycin & aminoglycoside hits must not drop."""
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            jp = td / "mtb_mdr.results.json"
+            tp = td / "mtb_mdr.tsv"
+            jp.write_text(
+                json.dumps({
+                    "id": "mtb_mdr",
+                    "dr_variants": [
+                        {
+                            "gene_name": "gyrA",
+                            "change": "p.Asp94Gly",
+                            "type": "missense_variant",
+                            "filter": "pass",
+                            "drugs": [
+                                {"type": "drug_resistance", "drug": "levofloxacin", "confidence": "Assoc w R"},
+                                {"type": "drug_resistance", "drug": "moxifloxacin", "confidence": "Assoc w R"},
+                            ],
+                        },
+                        {
+                            "gene_name": "rplC",
+                            "change": "p.Cys154Arg",
+                            "type": "missense_variant",
+                            "filter": "pass",
+                            "drugs": [
+                                {"type": "drug_resistance", "drug": "linezolid", "confidence": "Assoc w R"},
+                            ],
+                        },
+                        {
+                            "gene_name": "pncA",
+                            "change": "p.His57Asp",
+                            "type": "missense_variant",
+                            "filter": "pass",
+                            "drugs": [
+                                {"type": "drug_resistance", "drug": "pyrazinamide", "confidence": "Assoc w R"},
+                            ],
+                        },
+                        {
+                            "gene_name": "rpoB",
+                            "change": "p.Ser450Leu",
+                            "type": "missense_variant",
+                            "filter": "pass",
+                            "drugs": [
+                                {"type": "drug_resistance", "drug": "rifampicin", "confidence": "Assoc w R"},
+                            ],
+                        },
+                        {
+                            "gene_name": "rrs",
+                            "change": "n.1401A>G",
+                            "type": "non_coding_transcript_exon_variant",
+                            "filter": "pass",
+                            "drugs": [
+                                {"type": "drug_resistance", "drug": "amikacin", "confidence": "Assoc w R"},
+                                {"type": "drug_resistance", "drug": "kanamycin", "confidence": "Assoc w R"},
+                            ],
+                        },
+                        {
+                            "gene_name": "embB",
+                            "change": "p.Met306Val",
+                            "type": "missense_variant",
+                            "filter": "pass",
+                            "drugs": [
+                                {"type": "drug_resistance", "drug": "ethambutol", "confidence": "Not assoc w R"},
+                            ],
+                        },
+                    ],
+                    "other_variants": [],
+                }),
+                encoding="utf-8",
+            )
+            spr.tbprofiler_json_to_amr_tsv(jp, tp)
+            header = tp.read_text(encoding="utf-8").splitlines()[0]
+            self.assertEqual(header, "Element symbol\tScope\tType\tSubtype\tClass\tSubclass\tMethod")
+
+            rows = feat.parse_amr_tsv(tp)
+            by_sym = {r["symbol"]: r for r in rows}
+            self.assertEqual(by_sym["gyrA_D94G"]["class"], "QUINOLONE")
+            self.assertEqual(by_sym["rplC_C154R"]["class"], "OXAZOLIDINONE")
+            self.assertEqual(by_sym["pncA_H57D"]["class"], "PYRAZINAMIDE")
+            self.assertIn("NICOTINAMIDE", by_sym["pncA_H57D"]["subclass"])
+            self.assertEqual(by_sym["rpoB_S450L"]["class"], "RIFAMYCIN")
+            self.assertEqual(by_sym["rrs_A1401G"]["class"], "AMINOGLYCOSIDE")
+            self.assertEqual(by_sym["embB_M306V"]["class"], "VARIANT_ONLY")
+
+            for cat_v2 in (False, True):
+                for fq in ("levofloxacin", "moxifloxacin", "ofloxacin", "ciprofloxacin"):
+                    self.assertEqual(
+                        feat.evaluate_catalog_rule(rows, "mycobacterium_tuberculosis", fq, catalog_v2=cat_v2),
+                        1,
+                        msg=f"MTB {fq} (catalog_v2={cat_v2}) should call resistant",
+                    )
+                self.assertEqual(
+                    feat.evaluate_catalog_rule(rows, "mycobacterium_tuberculosis", "linezolid", catalog_v2=cat_v2), 1
+                )
+                self.assertEqual(
+                    feat.evaluate_catalog_rule(rows, "mycobacterium_tuberculosis", "pyrazinamide", catalog_v2=cat_v2), 1
+                )
+                self.assertEqual(
+                    feat.evaluate_catalog_rule(rows, "mycobacterium_tuberculosis", "nicotinamide", catalog_v2=cat_v2), 1
+                )
+                self.assertEqual(
+                    feat.evaluate_catalog_rule(rows, "mycobacterium_tuberculosis", "rifampin", catalog_v2=cat_v2), 1
+                )
+                self.assertEqual(
+                    feat.evaluate_catalog_rule(rows, "mycobacterium_tuberculosis", "rifabutin", catalog_v2=cat_v2), 1
+                )
+                self.assertEqual(
+                    feat.evaluate_catalog_rule(rows, "mycobacterium_tuberculosis", "amikacin", catalog_v2=cat_v2), 1
+                )
+                self.assertEqual(
+                    feat.evaluate_catalog_rule(rows, "mycobacterium_tuberculosis", "kanamycin", catalog_v2=cat_v2), 1
+                )
+                # Ungraded / uncalled drugs must remain 0.
+                self.assertEqual(
+                    feat.evaluate_catalog_rule(rows, "mycobacterium_tuberculosis", "ethambutol", catalog_v2=cat_v2), 0
+                )
+                self.assertEqual(
+                    feat.evaluate_catalog_rule(rows, "mycobacterium_tuberculosis", "streptomycin", catalog_v2=cat_v2), 0
+                )
+
+    def test_salmonella_pefloxacin_and_spectinomycin_rules(self) -> None:
+        self.assertEqual(feat.resolve_catalog_rule("salmonella_enterica", "pefloxacin"), (("C:QUINOLONE",),))
+        self.assertEqual(feat.resolve_catalog_rule("salmonella_enterica", "spectinomycin"), (("S:SPECTINOMYCIN",),))
+
+        row_gyra = [{"Element type": "AMR", "Element symbol": "gyrA_S83F", "Class": "QUINOLONE", "Subclass": "QUINOLONE", "Method": "POINTX"}]
+        row_qnr = [{"Element type": "AMR", "Element symbol": "qnrS1", "Class": "QUINOLONE", "Subclass": "QUINOLONE", "Method": "EXACTX"}]
+        row_bla = [{"Element type": "AMR", "Element symbol": "blaTEM-1", "Class": "BETA-LACTAM", "Subclass": "BETA-LACTAM", "Method": "EXACTX"}]
+        self.assertEqual(feat.evaluate_catalog_rule(row_gyra, "salmonella_enterica", "pefloxacin", catalog_v2=True), 1)
+        self.assertEqual(feat.evaluate_catalog_rule(row_qnr, "salmonella_enterica", "pefloxacin", catalog_v2=True), 1)
+        self.assertEqual(feat.evaluate_catalog_rule(row_bla, "salmonella_enterica", "pefloxacin", catalog_v2=True), 0)
+
+        row_spw = [{"Element type": "AMR", "Element symbol": "spw", "Class": "AMINOGLYCOSIDE", "Subclass": "SPECTINOMYCIN", "Method": "EXACTX"}]
+        row_aada = [{"Element type": "AMR", "Element symbol": "aadA13", "Class": "AMINOGLYCOSIDE", "Subclass": "STREPTOMYCIN/SPECTINOMYCIN", "Method": "EXACTX"}]
+        row_str = [{"Element type": "AMR", "Element symbol": "aph(3'')-Ib", "Class": "AMINOGLYCOSIDE", "Subclass": "STREPTOMYCIN", "Method": "EXACTX"}]
+        self.assertEqual(feat.evaluate_catalog_rule(row_spw, "salmonella_enterica", "spectinomycin", catalog_v2=True), 1)
+        self.assertEqual(feat.evaluate_catalog_rule(row_aada, "salmonella_enterica", "spectinomycin", catalog_v2=True), 1)
+        self.assertEqual(feat.evaluate_catalog_rule(row_str, "salmonella_enterica", "spectinomycin", catalog_v2=True), 0)
+
+    def test_area4b_v2_default_excludes_blocks34_and_exposes_block0(self) -> None:
+        amr_rows, X_k15, X_k31, y, tr_idx, te_idx, groups_tr, strata_all = self._synthetic_cohort(seed=31)
+        default_specs = feat.build_area4b_block_specs(
+            amr_rows,
+            "escherichia_coli",
+            "ceftriaxone",
+            X_k15_all=X_k15,
+            X_k31_all=X_k31,
+            strata_all=strata_all,
+            kmer_budget=20,
+        )
+        default_names = [n for n, _ in default_specs]
+        self.assertEqual(default_names, ["block0_known_gene_v2", "block1_amr_v2", "block2_k15_k31_cmh"])
+        self.assertNotIn("block3_protein_site", default_names)
+        self.assertNotIn("block4_reg7c_strict", default_names)
+
+        # Opt-in legacy flag restores Blocks 3 & 4 for backward reproducibility.
+        legacy_specs = feat.build_area4b_block_specs(
+            amr_rows,
+            "escherichia_coli",
+            "ceftriaxone",
+            X_k15_all=X_k15,
+            X_k31_all=X_k31,
+            strata_all=strata_all,
+            kmer_budget=20,
+            include_legacy_blocks34=True,
+        )
+        legacy_names = [n for n, _ in legacy_specs]
+        self.assertIn("block3_protein_site", legacy_names)
+        self.assertIn("block4_reg7c_strict", legacy_names)
+
+        # Separate Block 0 + Block 1 exposure: X_block0 is (n, 1) and Block 1 omits duplicate catalog_v2.
+        Xb0_tr, Xb0_te, _, Xb1_tr, Xb1_te, _ = feat.build_block0_kg_plus_b1_matrices(
+            amr_rows, tr_idx, te_idx, "escherichia_coli", "ceftriaxone"
+        )
+        self.assertEqual(Xb0_tr.shape, (len(tr_idx), 1))
+        self.assertEqual(Xb0_te.shape, (len(te_idx), 1))
+        Xb1_with_cat, _, _ = feat.build_block1_amr_matrix(
+            amr_rows, tr_idx, te_idx, "escherichia_coli", "ceftriaxone", include_catalog_v2=True
+        )
+        self.assertEqual(Xb1_tr.shape[1] + 1, Xb1_with_cat.shape[1])
+
+    def test_block0_kg_plus_b1_separate_l2_rescues_catalog_from_block1_dilution(self) -> None:
+        rng = np.random.default_rng(20261219)
+        clade_n = 28
+        n_clades = 6  # 5 train clades + 1 held-out test clade
+        n = clade_n * n_clades
+        n_tr = clade_n * 5
+        clade_id = np.repeat(np.arange(n_clades, dtype=np.int64), clade_n)
+
+        # True causal resistance follows catalog_v2 (blaCTX-M-15) across all clades.
+        # 120 decoy non-target AMR genes carry strong clade-confounded patterns inside training clades.
+        causal_cat = rng.random(n) < 0.45
+        y = causal_cat.copy()
+        flip = rng.random(n) < 0.04
+        y = np.where(flip, ~y, y)
+
+        clade_decoy_probs = rng.uniform(0.15, 0.85, size=(n_clades, 120))
+        amr_rows: list[list[dict[str, str]]] = []
+        for i in range(n):
+            rows: list[dict[str, str]] = []
+            if causal_cat[i]:
+                rows.append({
+                    "Element type": "AMR",
+                    "Element symbol": f"blaCTX-M-{(i % 25) + 1}",  # fragmented across 25 rare alleles!
+                    "Subclass": "CEPHALOSPORIN",
+                    "Class": "BETA-LACTAM",
+                    "Method": "EXACTX",
+                })
+            c = int(clade_id[i])
+            # Add correlated clade-linked decoy genes (other drug classes).
+            for g in range(120):
+                p_g = clade_decoy_probs[c, g]
+                if c < 5 and g < 40:
+                    p_g = 0.85 if (y[i] == (c % 2 == 0)) else 0.15
+                if rng.random() < p_g:
+                    rows.append({
+                        "Element type": "AMR",
+                        "Element symbol": f"decoyGene_{g}",
+                        "Subclass": "TETRACYCLINE",
+                        "Class": "TETRACYCLINE",
+                        "Method": "EXACTX",
+                    })
+            amr_rows.append(rows)
+
+        tr_idx = np.arange(n_tr, dtype=np.int64)
+        te_idx = np.arange(n_tr, n, dtype=np.int64)
+        groups_tr = clade_id[:n_tr]
+
+        b01_specs = feat.build_area4b_block_specs(
+            amr_rows, "escherichia_coli", "ceftriaxone", include_block0=True, include_legacy_blocks34=False
+        )
+        b1_specs = feat.build_area4b_block_specs(
+            amr_rows, "escherichia_coli", "ceftriaxone", include_block0=False, include_legacy_blocks34=False
+        )
+        res_b01 = feat.fit_and_score_area4b_binary(b01_specs, y, tr_idx, te_idx, groups_tr, inner_k=5, block2_guard_1se=False)
+        res_b1 = feat.fit_and_score_area4b_binary(b1_specs, y, tr_idx, te_idx, groups_tr, inner_k=5, block2_guard_1se=False)
+
+        self.assertEqual(res_b01.block_names, ("block0_known_gene_v2", "block1_amr_v2"))
+        # Block 0 receives a strictly lighter L2 penalty than the 120+ noisy Block-1 genes.
+        self.assertLess(res_b01.picked_lambdas[0], res_b01.picked_lambdas[1])
+        ba_b01 = agg.binary_metrics(y[te_idx], res_b01.test_probs_raw, threshold=0.50)["balanced_accuracy"]
+        ba_b1 = agg.binary_metrics(y[te_idx], res_b1.test_probs_raw, threshold=0.50)["balanced_accuracy"]
+        self.assertGreaterEqual(ba_b01, ba_b1)
+        self.assertGreater(ba_b01, 0.85)
+
+    def test_block2_1se_guard_rejects_noise_kmers_and_admits_true_kmer_signal(self) -> None:
+        # Case A: Pure random noise k-mers in Block 2 alongside strong Block 0 + Block 1 -> REJECTED.
+        rng = np.random.default_rng(20261221)
+        n_tr, n_te = 150, 50
+        n = n_tr + n_te
+        groups_tr = np.repeat(np.arange(15, dtype=np.int64), n_tr // 15)
+        causal = rng.random(n) < 0.50
+        y = np.where(rng.random(n) < 0.05, ~causal, causal)
+        amr_rows = [
+            [{"Element type": "AMR", "Element symbol": "blaCTX-M-15", "Subclass": "CEPHALOSPORIN", "Class": "BETA-LACTAM", "Method": "EXACTX"}]
+            if causal[i]
+            else []
+            for i in range(n)
+        ]
+        X_k31_noise = (rng.random((n, 200)) < 0.35).astype(np.float64)
+        tr_idx = np.arange(n_tr, dtype=np.int64)
+        te_idx = np.arange(n_tr, n, dtype=np.int64)
+        strata_all = np.concatenate([groups_tr, np.full(n_te, -1, dtype=np.int64)])
+
+        specs_guarded = feat.build_area4b_block_specs(
+            amr_rows, "escherichia_coli", "ceftriaxone", X_k31_all=X_k31_noise, strata_all=strata_all, kmer_budget=100
+        )
+        specs_base = feat.build_area4b_block_specs(
+            amr_rows, "escherichia_coli", "ceftriaxone"
+        )
+        res_guarded = feat.fit_and_score_area4b_binary(specs_guarded, y, tr_idx, te_idx, groups_tr, inner_k=5, block2_guard_1se=True)
+        res_base = feat.fit_and_score_area4b_binary(specs_base, y, tr_idx, te_idx, groups_tr, inner_k=5, block2_guard_1se=False)
+
+        assert res_guarded.guard_info is not None
+        self.assertTrue(res_guarded.guard_info["guard_applied"])
+        self.assertFalse(res_guarded.guard_info["admitted"])
+        self.assertEqual(res_guarded.block_names, ("block0_known_gene_v2", "block1_amr_v2"))
+        self.assertEqual(float(np.max(np.abs(res_guarded.test_probs_raw - res_base.test_probs_raw))), 0.0)
+
+        # Case B: Genuine lineage-transferable causal k-mers where Block 0 + Block 1 have zero signal -> ADMITTED.
+        amr_empty: list[list[dict[str, str]]] = [[] for _ in range(n)]
+        X_k31_sig = (rng.random((n, 60)) < 0.30).astype(np.float64)
+        X_k31_sig[:, 0] = causal.astype(np.float64)
+        X_k31_sig[:, 1] = causal.astype(np.float64)
+        specs_sig = feat.build_area4b_block_specs(
+            amr_empty, "escherichia_coli", "ceftriaxone", X_k31_all=X_k31_sig, strata_all=strata_all, kmer_budget=40
+        )
+        res_sig = feat.fit_and_score_area4b_binary(specs_sig, y, tr_idx, te_idx, groups_tr, inner_k=5, block2_guard_1se=True)
+        assert res_sig.guard_info is not None
+        self.assertTrue(res_sig.guard_info["guard_applied"])
+        self.assertTrue(res_sig.guard_info["admitted"])
+        self.assertIn("block2_k15_k31_cmh", res_sig.block_names)
+        ba_sig = agg.binary_metrics(y[te_idx], res_sig.test_probs_raw, threshold=0.50)["balanced_accuracy"]
+        self.assertGreater(ba_sig, 0.85)
+
+    def test_five_of_five_outer_label_poisoning_proof_area4b_v2(self) -> None:
+        """Deterministic 5/5-fold outer-label poisoning proof for Area 4B-v2 (`max_abs_diff == 0.0`)."""
+        rng = np.random.default_rng(20261225)
+        n_groups = 15
+        per_group = 12
+        n = n_groups * per_group
+        groups = np.repeat(np.arange(n_groups, dtype=np.int64), per_group)
+        outer_folds = groups % 5
+
+        causal_gene = rng.random(n) < 0.45
+        causal_kmer = rng.random(n) < 0.25
+        y = np.where(rng.random(n) < 0.05, ~(causal_gene | causal_kmer), (causal_gene | causal_kmer))
+
+        amr_rows = []
+        for i in range(n):
+            rows = []
+            if causal_gene[i]:
+                rows.append({"Element type": "AMR", "Element symbol": "blaCTX-M-15", "Subclass": "CEPHALOSPORIN", "Class": "BETA-LACTAM", "Method": "EXACTX"})
+            if i % 4 == 0:
+                rows.append({"Element type": "AMR", "Element symbol": "tet(A)", "Subclass": "TETRACYCLINE", "Class": "TETRACYCLINE", "Method": "EXACTX"})
+            amr_rows.append(rows)
+
+        X_k15 = (rng.random((n, 20)) < 0.3).astype(np.float64)
+        X_k31 = (rng.random((n, 40)) < 0.3).astype(np.float64)
+        X_k31[:, 0] = causal_kmer.astype(np.float64)
+
+        global_max_abs_diff = 0.0
+        for fold_id in range(5):
+            te_idx = np.flatnonzero(outer_folds == fold_id)
+            tr_idx = np.flatnonzero(outer_folds != fold_id)
+            groups_tr = groups[tr_idx]
+            strata_all = np.full(n, -1, dtype=np.int64)
+            strata_all[tr_idx] = groups_tr
+
+            y_poison = y.copy()
+            y_poison[te_idx] = ~y_poison[te_idx]
+
+            specs_clean = feat.build_area4b_block_specs(
+                amr_rows, "escherichia_coli", "ceftriaxone", X_k15_all=X_k15, X_k31_all=X_k31, strata_all=strata_all, kmer_budget=25
+            )
+            specs_poison = feat.build_area4b_block_specs(
+                amr_rows, "escherichia_coli", "ceftriaxone", X_k15_all=X_k15, X_k31_all=X_k31, strata_all=strata_all, kmer_budget=25
+            )
+            res_c = feat.fit_and_score_area4b_binary(specs_clean, y, tr_idx, te_idx, groups_tr, inner_k=4, block2_guard_1se=True)
+            res_p = feat.fit_and_score_area4b_binary(specs_poison, y_poison, tr_idx, te_idx, groups_tr, inner_k=4, block2_guard_1se=True)
+
+            diff_raw = float(np.max(np.abs(res_c.test_probs_raw - res_p.test_probs_raw)))
+            diff_platt = float(np.max(np.abs(res_c.test_probs_platt - res_p.test_probs_platt)))
+            global_max_abs_diff = max(global_max_abs_diff, diff_raw, diff_platt)
+            self.assertEqual(diff_raw, 0.0, msg=f"fold {fold_id} raw probs leaked outer labels")
+            self.assertEqual(diff_platt, 0.0, msg=f"fold {fold_id} platt probs leaked outer labels")
+            self.assertEqual(res_c.picked_lambdas, res_p.picked_lambdas)
+            self.assertEqual(res_c.block_names, res_p.block_names)
+            self.assertEqual(res_c.guard_info, res_p.guard_info)
+            self.assertEqual(res_c.state_fingerprints, res_p.state_fingerprints)
+
+        self.assertEqual(global_max_abs_diff, 0.0)
+
 
 class TestBlockT1AggregationHolmAndSanitizer(unittest.TestCase):
     def test_holm_bonferroni_and_mic_scoring(self) -> None:
@@ -359,6 +712,132 @@ class TestBlockT1AggregationHolmAndSanitizer(unittest.TestCase):
             bad_file.write_text("col\nSAMN12345678\n", encoding="utf-8")
             with self.assertRaises(RuntimeError):
                 agg.sanitize_files_strict([bad_file])
+
+    def test_species_runner_conformal_v2_zero_oracle_and_diagnostic_quarantine(self) -> None:
+        """Wired `evaluate_clinical_calibration_suite` uses zero-oracle `nonempty_mondrian`
+        (`empty_rate == 0.0`) on native T1 and passes `allow_oracle_diagnostic=True` ONLY
+        on explicit canonical/Vivli prior-grid diagnostic LSWC sweeps."""
+        rng = np.random.default_rng(20261219)
+        y_tr = np.array([0] * 60 + [1] * 60, dtype=np.int8)
+        # Cleanly separated training OOF probabilities so legacy Mondrian creates `{}` at p ~ 0.5
+        s_tr = np.concatenate([
+            rng.uniform(0.01, 0.12, size=60),
+            rng.uniform(0.88, 0.99, size=60),
+        ])
+        pred = feat.sel_cal.FixedTempConformalPredictor().fit(s_tr, y_tr)
+
+        # Include ambiguous probabilities at 0.50 where raw legacy Mondrian emits `{}` empty sets
+        s_te = np.concatenate([
+            rng.uniform(0.02, 0.15, size=20),
+            np.full(20, 0.50, dtype=np.float64),
+            rng.uniform(0.85, 0.98, size=20),
+        ])
+        y_te = np.array([False] * 30 + [True] * 30, dtype=bool)
+        p_platt = pred.scaler.transform(s_te)
+
+        # Confirm the test fixture genuinely triggers legacy empty sets (non-trivial guard test)
+        leg_r, leg_s = pred.predict_sets(s_te, mode="legacy_mondrian", alpha=0.10)
+        self.assertGreater(float(np.mean((~leg_r) & (~leg_s))), 0.0)
+
+        # Spy on `pred.predict_sets` to verify exact quarantine discipline
+        recorded_calls: list[dict[str, object]] = []
+        orig_predict_sets = pred.predict_sets
+
+        def _spy_predict_sets(*args, **kwargs):
+            recorded_calls.append(dict(kwargs))
+            return orig_predict_sets(*args, **kwargs)
+
+        pred.predict_sets = _spy_predict_sets  # type: ignore[method-assign]
+        vivli_priors = {"ATLAS": {"escherichia_coli__ceftriaxone": 0.18}}
+        suite = spr.evaluate_clinical_calibration_suite(
+            y_te,
+            s_te,
+            p_platt,
+            pred,
+            pi_train=float(pred.scaler.pi_train_),
+            dataset="escherichia_coli__ceftriaxone",
+            vivli_priors_by_program=vivli_priors,
+        )
+
+        cn = suite["conformal_native"]
+        self.assertEqual(cn["policy"], "nonempty_mondrian")
+        self.assertFalse(cn["oracle_prevalence_used"])
+        self.assertFalse(cn["online_aci_enabled"])
+        self.assertEqual(cn["empty_rate"], 0.0)
+        self.assertIn("asymmetric_clinical", cn)
+        self.assertEqual(cn["asymmetric_clinical"]["empty_rate"], 0.0)
+        self.assertFalse(cn["asymmetric_clinical"]["oracle_prevalence_used"])
+        for alpha in agg.CONFORMAL_ALPHAS:
+            key = f"a{int(round(alpha * 100)):02d}"
+            self.assertIn(key, cn["by_alpha"])
+            self.assertEqual(cn["by_alpha"][key]["nonempty_mondrian"]["empty_rate"], 0.0)
+
+        # Verify `allow_oracle_diagnostic=True` is ONLY used on explicit prior-grid LSWC sweeps
+        oracle_calls = [c for c in recorded_calls if c.get("allow_oracle_diagnostic")]
+        blind_calls = [c for c in recorded_calls if not c.get("allow_oracle_diagnostic")]
+        expected_diag_priors = list(agg.CANONICAL_PREVALENCE_GRID) + [0.18]
+        self.assertEqual(len(oracle_calls), len(expected_diag_priors))
+        for call in oracle_calls:
+            self.assertEqual(call.get("mode"), "lswc")
+            self.assertIn(call.get("pi_target"), expected_diag_priors)
+        self.assertGreater(len(blind_calls), 0)
+        for call in blind_calls:
+            self.assertEqual(call.get("mode"), "nonempty_mondrian")
+            self.assertIsNone(call.get("pi_target"))
+
+        # Verify default Area 4B-v2 MIC arm list includes `oof-auglag-b1` plus legacy comparators
+        self.assertIn("oof-auglag-b1", spr.DEFAULT_MIC_ARMS_V2)
+        self.assertIn("plate-clamped-sigma15-clip", spr.DEFAULT_MIC_ARMS_V2)
+        self.assertEqual(spr._resolve_mic_arms(None), spr.DEFAULT_MIC_ARMS_V2)
+        self.assertEqual(spr._resolve_mic_arms(spr.LEGACY_MIC_ARMS), spr.LEGACY_MIC_ARMS)
+        self.assertEqual(spr._resolve_mic_arms(["released,oof-auglag-b1"]), ("released", "oof-auglag-b1"))
+
+        # Verify `aggregate_species_reports` ingests Area 4B-v2 `conformal_native` and `oof_auglag_b1` cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            sp_dir = td / "species"
+            out_dir = td / "out"
+            sp_dir.mkdir()
+            for idx, sp in enumerate(("sp_a", "sp_b", "sp_c", "sp_d", "sp_e")):
+                doc = {
+                    "schema": "grm-area4b-block-t1-species-v1",
+                    "species": sp,
+                    "n_t1_unique_genomes": 60,
+                    "n_t1_fetched": 60,
+                    "n_t1_dedup_clean_genomes": 60,
+                    "dedup_summary": {"counts_by_class": {"CLEAN": 60}},
+                    "datasets": [{
+                        "dataset": f"{sp}__ceftriaxone",
+                        "species": sp,
+                        "drug": "ceftriaxone",
+                        "n_train": 120,
+                        "dedup_clean": {
+                            "n": 60, "n_r": 30, "n_s": 30,
+                            "area4b_full_050": {"balanced_accuracy": 0.92, "vme": 0.05, "me": 0.08, "log_loss": 0.25},
+                            "rev14_gbt": {"balanced_accuracy": 0.85, "vme": 0.12, "me": 0.15},
+                        },
+                        "clinical_calibration": suite,
+                    }],
+                    "mic_datasets": [{
+                        "dataset": f"{sp}__ceftriaxone",
+                        "species": sp,
+                        "drug": "ceftriaxone",
+                        "primary_p3_eligible": True,
+                        "n_test_mic": 120,
+                        "n_test_exact": 80,
+                        "arms": {
+                            "released": {"interval_nll": 1.85, "ca": 0.81, "ea_exact": 0.72, "ea_all": 0.80, "vme": 0.18},
+                            "plate_clamped_sigma15_clip": {"interval_nll": 1.40, "ca": 0.88, "ea_exact": 0.74, "ea_all": 0.85, "vme": 0.11},
+                            "oof_auglag_b1": {"interval_nll": 1.15, "ca": 0.91, "ea_exact": 0.78, "ea_all": 0.89, "vme": 0.08},
+                        },
+                    }],
+                }
+                (sp_dir / f"{sp}.json").write_text(json.dumps(doc), encoding="utf-8")
+            agg_res = agg.aggregate_species_reports(list(sp_dir.glob("*.json")), out_dir, frozen_commit_sha="0" * 40, n_boot=200, seed=7)
+            self.assertTrue(agg_res["holm_primary_dedup_clean"]["P3"]["preregistered_pass"])
+            self.assertAlmostEqual(agg_res["holm_primary_dedup_clean"]["P3"]["interval_nll"]["median"], -0.70, places=6)
+            self.assertTrue(math.isfinite(agg_res["holm_primary_dedup_clean"]["P4"]["median_lswc_cov_alpha10"]))
+            self.assertTrue(math.isfinite(agg_res["holm_primary_dedup_clean"]["P4"]["median_mondrian_abs_gap_alpha10"]))
 
 
 if __name__ == "__main__":

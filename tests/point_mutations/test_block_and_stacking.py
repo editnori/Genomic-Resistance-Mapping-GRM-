@@ -133,6 +133,107 @@ class BlockL2LogisticTests(unittest.TestCase):
         self.assertGreater(blk_state["picked_lambdas"][0], blk_state["picked_lambdas"][1])
         self.assertGreater(blk_ba, flat_ba + 0.10)
 
+    def test_inner_cv_1se_guard_math_and_single_fold_rejection(self):
+        # 5 lineage-clustered inner folds, 20 samples per fold (10 R, 10 S).
+        n_folds = 5
+        per_fold = 20
+        y = np.tile(np.array([True] * 10 + [False] * 10, dtype=bool), n_folds)
+        folds = np.repeat(np.arange(n_folds, dtype=np.int64), per_fold)
+        # Base predicts 60% recall / 100% spec -> BA = 0.80 on every fold.
+        base_p = np.zeros_like(y, dtype=np.float64)
+        for f in range(n_folds):
+            base_p[f * per_fold : f * per_fold + 6] = 0.9
+
+        # Case 1: Improvement on ONLY 1 inner fold (+0.20, 0, 0, 0, 0) -> mean == SE -> REJECTED!
+        aug_one_fold = base_p.copy()
+        aug_one_fold[6:10] = 0.9
+        g_one = CMP.inner_cv_balanced_accuracy_1se_guard(base_p, aug_one_fold, y, folds, se_mult=1.0)
+        self.assertTrue(g_one["guard_applied"])
+        self.assertFalse(g_one["admitted"])
+        self.assertAlmostEqual(g_one["mean_fold_delta_ba"], g_one["se_fold_delta_ba"], places=12)
+
+        # Case 2: Consistent improvement across all 5 inner folds -> ADMITTED!
+        aug_all = base_p.copy()
+        for f in range(n_folds):
+            aug_all[f * per_fold + 6 : f * per_fold + 9] = 0.9
+        g_all = CMP.inner_cv_balanced_accuracy_1se_guard(base_p, aug_all, y, folds, se_mult=1.0)
+        self.assertTrue(g_all["admitted"])
+        self.assertGreater(g_all["mean_fold_delta_ba"], 0.10)
+
+        # Case 3: Fewer than 2 polymorphic inner folds -> fail-closed REJECTED!
+        g_mono = CMP.inner_cv_balanced_accuracy_1se_guard(
+            base_p[:per_fold], aug_all[:per_fold], y[:per_fold], folds[:per_fold], se_mult=1.0
+        )
+        self.assertFalse(g_mono["admitted"])
+        self.assertEqual(g_mono["valid_inner_folds"], 1)
+
+    def test_evaluate_block_l2_fold_1se_guard_rejects_noise_and_passes_5of5_poisoning(self):
+        rng = np.random.default_rng(20261226)
+        n_groups = 15
+        per_group = 10
+        n_all = n_groups * per_group
+        groups = np.repeat(np.arange(n_groups, dtype=np.int64), per_group)
+        outer_folds = groups % 5
+
+        x_b0 = (rng.random((n_all, 1)) < 0.5).astype(np.float64)
+        x_b1 = rng.normal(scale=0.5, size=(n_all, 20))
+        x_b2_noise = rng.normal(scale=1.0, size=(n_all, 120))
+        y = np.where(rng.random(n_all) < 0.05, x_b0[:, 0] < 0.5, x_b0[:, 0] > 0.5)
+
+        arm_b0 = CMP.ArmSpec("block0", "synthetic", lambda tr, ev, yt: (x_b0[tr], x_b0[ev], None))
+        arm_b1 = CMP.ArmSpec("block1", "synthetic", lambda tr, ev, yt: (x_b1[tr], x_b1[ev], None))
+        arm_b2 = CMP.ArmSpec("block2_noise", "synthetic", lambda tr, ev, yt: (x_b2_noise[tr], x_b2_noise[ev], None))
+
+        small_grid = (0.01, 0.1, 1.0, 10.0, 100.0, 1e4)
+        rejected_folds = 0
+        global_max_abs_diff = 0.0
+        for fold_id in range(5):
+            test_mask = outer_folds == fold_id
+            train_mask = ~test_mask
+            inner = np.full(n_all, -1, dtype=np.int64)
+            tr_groups = sorted(int(g) for g in np.unique(groups[train_mask]))
+            grp_to_in = {g: i % 4 for i, g in enumerate(tr_groups)}
+            for idx in np.flatnonzero(train_mask):
+                inner[idx] = grp_to_in[int(groups[idx])]
+            fo = {"fold": fold_id, "train": train_mask, "test": test_mask, "inner": inner}
+
+            _, te_clean, st_clean = CMP.evaluate_block_l2_fold(
+                [arm_b0, arm_b1, arm_b2],
+                y,
+                fo,
+                4,
+                small_grid,
+                guarded_from_index=2,
+                guard_se_mult=1.0,
+            )
+            _, te_base, _ = CMP.evaluate_block_l2_fold(
+                [arm_b0, arm_b1], y, fo, 4, small_grid
+            )
+            if not st_clean["guard"]["admitted"]:
+                rejected_folds += 1
+                self.assertEqual(st_clean["active_block_names"], ("block0", "block1"))
+                self.assertEqual(float(np.max(np.abs(te_clean - te_base))), 0.0)
+
+            y_poison = y.copy()
+            y_poison[test_mask] = ~y_poison[test_mask]
+            _, te_poison, st_poison = CMP.evaluate_block_l2_fold(
+                [arm_b0, arm_b1, arm_b2],
+                y_poison,
+                fo,
+                4,
+                small_grid,
+                guarded_from_index=2,
+                guard_se_mult=1.0,
+            )
+            diff = float(np.max(np.abs(te_clean - te_poison)))
+            global_max_abs_diff = max(global_max_abs_diff, diff)
+            self.assertEqual(diff, 0.0)
+            self.assertEqual(st_clean["picked_lambdas"], st_poison["picked_lambdas"])
+            self.assertEqual(st_clean["guard"], st_poison["guard"])
+
+        self.assertEqual(global_max_abs_diff, 0.0)
+        self.assertGreaterEqual(rejected_folds, 4)
+
 
 class SimplexStackingTests(unittest.TestCase):
     def test_project_simplex_properties_and_edges(self):

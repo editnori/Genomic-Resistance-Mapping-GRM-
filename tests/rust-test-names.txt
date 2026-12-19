@@ -738,10 +738,12 @@ src/lib.rs learn::gbt::tests::aft_interval_fits_mixed_censored_and_off_grid_targ
 src/lib.rs learn::gbt::tests::aft_interval_gradient_and_hessian_match_finite_differences
 src/lib.rs learn::gbt::tests::aft_interval_stays_finite_and_bounded_on_all_one_sided_and_open_folds
 src/lib.rs learn::gbt::tests::auglag_censored_grad_hess_matches_central_finite_differences_and_reduces_to_censored
+src/lib.rs learn::gbt::tests::auglag_feasible_region_gradient_and_hessian_are_identically_zero_while_aft_drifts
 src/lib.rs learn::gbt::tests::censored_regression_respects_bounds
 src/lib.rs learn::gbt::tests::dual_head_guarded_plate_bounds_guarantee_zero_clinical_disagreement_and_zero_leakage
 src/lib.rs learn::gbt::tests::early_stopping_can_keep_the_unboosted_baseline
 src/lib.rs learn::gbt::tests::equal_counts_on_other_samples_follow_the_rounded_gain_under_both_rules
+src/lib.rs learn::gbt::tests::exact_row_sigma_calibration_minimizes_exact_nll_and_is_outer_poison_invariant
 src/lib.rs learn::gbt::tests::fit_and_fit_with_init_margin_handle_empty_features_cleanly
 src/lib.rs learn::gbt::tests::fit_with_init_margin_recovers_orthogonal_residual_shift_and_lowers_val_nll
 src/lib.rs learn::gbt::tests::fit_with_init_margin_skips_zero_split_constant_trees_and_preserves_init_margin
@@ -825,6 +827,7 @@ src/lib.rs learn::micplan::tests::grouped_arms_end_to_end_kill_val_candidate_scr
 src/lib.rs learn::micplan::tests::grouped_arms_split_before_screening_and_keep_released_and_ordered_bit_identical
 src/lib.rs learn::micplan::tests::mic_to_interval_aligns_with_decides_across_censoring_modes
 src/lib.rs learn::micplan::tests::one_dilution_step_gives_its_step_and_no_threshold
+src/lib.rs learn::micplan::tests::oof_auglag_b1_study_and_lineage_grouped_sigma_prevents_insample_underdispersion_and_poisoning
 src/lib.rs learn::micplan::tests::ordered_predictions_are_steps_inside_the_training_range
 src/lib.rs learn::micplan::tests::predictions_read_no_test_genome
 src/lib.rs learn::micplan::tests::test_mics_leave_the_residual_fit_as_it_was
@@ -889,6 +892,7 @@ src/lib.rs learn::screen_arm::tests::the_strata_do_not_change_with_the_labels
 src/lib.rs learn::screen_arm::tests::ties_break_by_the_lower_row_and_the_budget_fills_with_zeros
 src/lib.rs learn::screen_arm::tests::union_cmh_screen_is_deterministic_and_zero_leakage_under_outer_label_poisoning
 src/lib.rs learn::screen_arm::tests::with_one_stratum_the_statistic_is_the_chi_square_times_n_less_one_over_n
+src/lib.rs learn::selective::tests::area4b_v2_nonempty_mondrian_guard_class_quantiles_and_zero_test_label_dependence
 src/lib.rs learn::selective::tests::blind_confidence_uniform_spread_and_matched_coverage_hand_computed_sets
 src/lib.rs learn::selective::tests::calibrate_fold_joint_declines_spanning_ties_for_every_weight
 src/lib.rs learn::selective::tests::calibrated_cutoffs_ladder_and_full_coverage_match_hand_computed_reference
