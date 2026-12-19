@@ -67,8 +67,11 @@ CUTOFF = 0.5
 LOSS_CLIP = 1e-4  # matches src/cutoff.rs and scripts/c7-outside/outside.py
 INNER_LOSS_CLIP = 1e-9  # matches learn::lasso::log_loss
 DEFAULT_LAMBDA_GRID = (1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0, 1000.0)
+BLOCK_LAMBDA_GRID = (1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0, 1000.0, 1e4, 1e5)
 DEFAULT_TOL = 1e-9
 DEFAULT_MAX_ITER = 60
+SIMPLEX_DEFAULT_TOL = 1e-10
+SIMPLEX_DEFAULT_MAX_ITER = 500
 ZERO_COEF_TOL = 1e-12
 KMER_SCREEN_DEFAULT = 4000
 _MATRIX_STREAM_BYTES = 1 << 24
@@ -1188,6 +1191,388 @@ def predict_l2_logistic(X: np.ndarray, coef: np.ndarray, intercept: float) -> np
     return probs
 
 
+def _block_logistic_objective(
+    X: np.ndarray,
+    y_f: np.ndarray,
+    w_norm: np.ndarray,
+    coef: np.ndarray,
+    intercept: float,
+    lam_vec: np.ndarray,
+) -> float:
+    z = X @ coef + intercept
+    log1p_exp = np.logaddexp(0.0, z)
+    nll = float(np.sum(w_norm * (log1p_exp - y_f * z)))
+    return nll + 0.5 * float(np.sum(lam_vec * coef * coef))
+
+
+def fit_block_l2_logistic(
+    X_blocks: Sequence[np.ndarray],
+    y: np.ndarray,
+    block_lambdas: Sequence[float],
+    *,
+    tol: float = DEFAULT_TOL,
+    max_iter: int = DEFAULT_MAX_ITER,
+    block_grams: Sequence[np.ndarray | None] | None = None,
+    X_concat: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Deterministic class-balanced multi-block L2-regularized logistic regression.
+
+    Solves min_{w, b} (1/n) sum_i omega_i log(1 + exp(-y'_i (x_i . w + b)))
+                      + (1/2) sum_g lam_g ||w_(g)||_2^2
+    via Jacobi-preconditioned primal Newton-IRLS (p <= n) or multi-block
+    Woodbury SPD Newton-IRLS (p > n) using per-block Gram matrices K_g = X_g X_g^T.
+    """
+    n_blocks = len(X_blocks)
+    _need(n_blocks >= 1, "fit_block_l2_logistic requires at least one feature block")
+    _need(len(block_lambdas) == n_blocks, "block_lambdas length must match X_blocks")
+    lams: list[float] = []
+    for lam in block_lambdas:
+        _need(_is_strict_num(lam) and lam > 0.0 and math.isfinite(lam), "block lambda must be finite and > 0")
+        lams.append(float(lam))
+    _need(_is_strict_int(max_iter) and max_iter >= 1, "max_iter must be an integer >= 1")
+    _need(_is_strict_num(tol) and tol > 0.0 and math.isfinite(tol), "tol must be finite and > 0")
+
+    yb = np.asarray(y, dtype=bool)
+    n = int(yb.shape[0])
+    _need(yb.ndim == 1 and n > 0, "y must be a non-empty 1D array")
+    y_f = yb.astype(np.float64)
+    w_sample = class_balanced_weights(yb)
+    w_norm = w_sample / float(n)
+
+    widths: list[int] = []
+    clean_blocks: list[np.ndarray] = []
+    for b_idx, blk in enumerate(X_blocks):
+        arr = np.ascontiguousarray(blk, dtype=np.float64)
+        _need(arr.ndim == 2 and arr.shape[0] == n, f"block {b_idx} row count mismatch")
+        widths.append(int(arr.shape[1]))
+        clean_blocks.append(arr)
+
+    p = int(sum(widths))
+    if p == 0:
+        return {
+            "coef": np.zeros(0, dtype=np.float64),
+            "intercept": 0.0,
+            "converged": True,
+            "n_iter": 0,
+            "null_fit": True,
+            "grad_norm": 0.0,
+            "block_widths": tuple(widths),
+            "block_lambdas": tuple(lams),
+        }
+
+    if X_concat is not None:
+        X = np.ascontiguousarray(X_concat, dtype=np.float64)
+        _need(X.shape == (n, p), "X_concat shape mismatch")
+    else:
+        nonempty = [b for b in clean_blocks if b.shape[1] > 0]
+        X = np.ascontiguousarray(np.concatenate(nonempty, axis=1), dtype=np.float64)
+
+    lam_vec = np.empty(p, dtype=np.float64)
+    offset = 0
+    for width, lam in zip(widths, lams):
+        if width > 0:
+            lam_vec[offset : offset + width] = lam
+            offset += width
+    inv_lam = 1.0 / lam_vec
+
+    p0 = np.full(n, 0.5, dtype=np.float64)
+    g0_w = X.T @ (w_norm * (p0 - y_f))
+    if float(np.max(np.abs(g0_w))) <= ZERO_COEF_TOL:
+        return {
+            "coef": np.zeros(p, dtype=np.float64),
+            "intercept": 0.0,
+            "converged": True,
+            "n_iter": 0,
+            "null_fit": True,
+            "grad_norm": 0.0,
+            "block_widths": tuple(widths),
+            "block_lambdas": tuple(lams),
+        }
+
+    coef = np.zeros(p, dtype=np.float64)
+    intercept = 0.0
+    use_woodbury = p > n
+
+    K_eff: np.ndarray | None = None
+    if use_woodbury:
+        K_eff = np.zeros((n, n), dtype=np.float64)
+        for b_idx, (blk, width, lam) in enumerate(zip(clean_blocks, widths, lams)):
+            if width == 0:
+                continue
+            if block_grams is not None and block_grams[b_idx] is not None:
+                K_g = block_grams[b_idx]
+                assert K_g is not None
+            else:
+                K_g = blk @ blk.T
+            K_eff += K_g / lam
+
+    # Precompute symmetric Jacobi scaling d = [lam^{-1/2}, 1] for well-conditioned primal solves.
+    primal_scale = np.empty(p + 1, dtype=np.float64) if not use_woodbury else None
+    if primal_scale is not None:
+        primal_scale[:p] = np.sqrt(inv_lam)
+        primal_scale[p] = 1.0
+
+    converged = False
+    n_iter = 0
+    grad_norm = float("inf")
+    obj = _block_logistic_objective(X, y_f, w_norm, coef, intercept, lam_vec)
+
+    for it in range(1, max_iter + 1):
+        n_iter = it
+        z = X @ coef + intercept
+        prob = _sigmoid(z)
+        resid = w_norm * (prob - y_f)
+        g_w = X.T @ resid + lam_vec * coef
+        g_b = float(np.sum(resid))
+        grad_norm = float(max(np.max(np.abs(g_w)), abs(g_b)))
+        if grad_norm <= tol:
+            converged = True
+            break
+
+        s = np.maximum(w_norm * prob * (1.0 - prob), 1e-16)
+        if not use_woodbury:
+            assert primal_scale is not None
+            Xs = X * s[:, None]
+            H = np.empty((p + 1, p + 1), dtype=np.float64)
+            H[:p, :p] = X.T @ Xs
+            H[:p, :p].flat[:: p + 1] += lam_vec
+            col_b = X.T @ s
+            H[:p, p] = col_b
+            H[p, :p] = col_b
+            H[p, p] = float(np.sum(s))
+            rhs = np.empty(p + 1, dtype=np.float64)
+            rhs[:p] = -g_w
+            rhs[p] = -g_b
+            H_scaled = H * (primal_scale[:, None] * primal_scale[None, :])
+            rhs_scaled = rhs * primal_scale
+            step_scaled = np.linalg.solve(H_scaled, rhs_scaled)
+            step = step_scaled * primal_scale
+            dw = step[:p]
+            db = float(step[p])
+        else:
+            sqrt_s = np.sqrt(s)
+            assert K_eff is not None
+            M = K_eff * (sqrt_s[:, None] * sqrt_s[None, :])
+            M.flat[:: n + 1] += 1.0
+            h_wb = X.T @ s
+            h_bb = float(np.sum(s))
+            R = np.column_stack((-g_w, h_wb))
+            d_inv_r = inv_lam[:, None] * R
+            BR = sqrt_s[:, None] * (X @ d_inv_r)
+            Z_sol = np.linalg.solve(M, BR)
+            U = d_inv_r - inv_lam[:, None] * (X.T @ (sqrt_s[:, None] * Z_sol))
+            u1 = U[:, 0]
+            u2 = U[:, 1]
+            schur = max(h_bb - float(np.dot(h_wb, u2)), 1e-16)
+            db = (-g_b - float(np.dot(h_wb, u1))) / schur
+            dw = u1 - db * u2
+
+        directional = float(np.dot(g_w, dw)) + g_b * db
+        if directional >= 0.0:
+            dw = -g_w
+            db = -g_b
+            directional = float(np.dot(g_w, dw)) + g_b * db
+
+        alpha = 1.0
+        accepted = False
+        for _ in range(30):
+            cand_w = coef + alpha * dw
+            cand_b = intercept + alpha * db
+            cand_obj = _block_logistic_objective(X, y_f, w_norm, cand_w, cand_b, lam_vec)
+            if cand_obj <= obj + 1e-4 * alpha * directional + 1e-15:
+                coef = cand_w
+                intercept = cand_b
+                obj = cand_obj
+                accepted = True
+                break
+            alpha *= 0.5
+        if not accepted:
+            break
+
+    z = X @ coef + intercept
+    prob = _sigmoid(z)
+    resid = w_norm * (prob - y_f)
+    g_w = X.T @ resid + lam_vec * coef
+    g_b = float(np.sum(resid))
+    grad_norm = float(max(np.max(np.abs(g_w)), abs(g_b)))
+    if grad_norm <= tol:
+        converged = True
+
+    coef = np.where(np.abs(coef) <= ZERO_COEF_TOL, 0.0, coef)
+    null_fit = bool(np.all(coef == 0.0))
+    return {
+        "coef": coef,
+        "intercept": float(intercept),
+        "converged": converged,
+        "n_iter": n_iter,
+        "null_fit": null_fit,
+        "grad_norm": grad_norm,
+        "block_widths": tuple(widths),
+        "block_lambdas": tuple(lams),
+    }
+
+
+# ---------------------------------------------------------------- convex simplex stacking
+
+def project_simplex(v: np.ndarray) -> np.ndarray:
+    """Euclidean projection onto the unit probability simplex {w >= 0, sum(w) = 1}."""
+    arr = np.asarray(v, dtype=np.float64).ravel()
+    m = int(arr.shape[0])
+    _need(m >= 1, "simplex projection requires a non-empty vector")
+    _need(bool(np.all(np.isfinite(arr))), "simplex projection received non-finite values")
+    u = np.sort(arr)[::-1]
+    cssv = np.cumsum(u) - 1.0
+    ind = np.arange(1, m + 1, dtype=np.float64)
+    cond = u - cssv / ind > 0.0
+    rho = int(np.flatnonzero(cond)[-1])
+    theta = cssv[rho] / float(rho + 1)
+    w = np.maximum(arr - theta, 0.0)
+    total = float(np.sum(w))
+    if total > 0.0:
+        w = w / total
+    else:
+        w = np.full(m, 1.0 / float(m), dtype=np.float64)
+    return np.where(w == 0.0, 0.0, w)
+
+
+def predict_simplex_stack(
+    P_eval: np.ndarray,
+    weights: np.ndarray,
+    *,
+    space: str = "logit",
+    clip: float = LOSS_CLIP,
+) -> np.ndarray:
+    """Combine base-arm predicted probabilities with convex simplex weights."""
+    _need(space in ("logit", "prob"), "simplex space must be 'logit' or 'prob'")
+    _need(_is_strict_num(clip) and 0.0 < clip < 0.5, "simplex clip must be in (0, 0.5)")
+    P_arr = np.ascontiguousarray(P_eval, dtype=np.float64)
+    w_arr = np.asarray(weights, dtype=np.float64).ravel()
+    _need(P_arr.ndim == 2 and P_arr.shape[1] == w_arr.shape[0], "simplex prediction shape mismatch")
+    _need(bool(np.all(np.isfinite(P_arr))) and bool(np.all(np.isfinite(w_arr))), "non-finite simplex inputs")
+    P_c = np.clip(P_arr, clip, 1.0 - clip)
+    if space == "logit":
+        logits = np.log(P_c / (1.0 - P_c))
+        return _sigmoid(logits @ w_arr)
+    out = P_c @ w_arr
+    return np.clip(out, clip, 1.0 - clip)
+
+
+def fit_simplex_weights(
+    P_oof: np.ndarray,
+    y: np.ndarray,
+    *,
+    space: str = "logit",
+    clip: float = LOSS_CLIP,
+    tol: float = SIMPLEX_DEFAULT_TOL,
+    max_iter: int = SIMPLEX_DEFAULT_MAX_ITER,
+) -> dict[str, Any]:
+    """Fit non-negative convex simplex weights (w >= 0, sum = 1) on OOF predictions.
+
+    Minimizes class-balanced log loss via deterministic Projected Gradient Descent
+    with Barzilai-Borwein step sizing and Armijo backtracking, certified by the
+    exact Frank-Wolfe duality gap on the probability simplex.
+    """
+    _need(space in ("logit", "prob"), "simplex space must be 'logit' or 'prob'")
+    _need(_is_strict_num(clip) and 0.0 < clip < 0.5, "simplex clip must be in (0, 0.5)")
+    _need(_is_strict_num(tol) and tol > 0.0 and math.isfinite(tol), "tol must be finite and > 0")
+    _need(_is_strict_int(max_iter) and max_iter >= 1, "max_iter must be an integer >= 1")
+
+    P_arr = np.ascontiguousarray(P_oof, dtype=np.float64)
+    yb = np.asarray(y, dtype=bool)
+    _need(P_arr.ndim == 2 and yb.ndim == 1 and P_arr.shape[0] == yb.shape[0], "P_oof and y shape mismatch")
+    n, m = P_arr.shape
+    _need(n > 0 and m >= 1, "P_oof must be non-empty")
+    _need(bool(np.all(np.isfinite(P_arr))), "P_oof contains non-finite values")
+
+    y_f = yb.astype(np.float64)
+    w_norm = class_balanced_weights(yb) / float(n)
+    P_c = np.clip(P_arr, clip, 1.0 - clip)
+    L_mat = np.log(P_c / (1.0 - P_c)) if space == "logit" else None
+
+    def _obj_and_grad(w_vec: np.ndarray) -> tuple[float, np.ndarray]:
+        if space == "logit":
+            assert L_mat is not None
+            z = L_mat @ w_vec
+            val = float(np.sum(w_norm * (np.logaddexp(0.0, z) - y_f * z)))
+            prob = _sigmoid(z)
+            grad = L_mat.T @ (w_norm * (prob - y_f))
+            return val, grad
+        p_mix = np.clip(P_c @ w_vec, 1e-15, 1.0 - 1e-15)
+        val = float(np.sum(w_norm * np.where(yb, -np.log(p_mix), -np.log(1.0 - p_mix))))
+        d_p = np.where(yb, -w_norm / p_mix, w_norm / (1.0 - p_mix))
+        grad = P_c.T @ d_p
+        return val, grad
+
+    w = np.full(m, 1.0 / float(m), dtype=np.float64)
+    obj, g = _obj_and_grad(w)
+    gap = float(np.dot(g, w) - np.min(g))
+    converged = gap <= tol
+    n_iter = 0
+    step_init = 1.0
+
+    for it in range(1, max_iter + 1):
+        if converged:
+            break
+        n_iter = it
+        step = step_init
+        accepted = False
+        cand_w = w
+        cand_obj = obj
+        cand_g = g
+        for _ in range(50):
+            trial = project_simplex(w - step * g)
+            diff = trial - w
+            slope = float(np.dot(g, diff))
+            if slope >= -1e-18:
+                break
+            t_obj, t_g = _obj_and_grad(trial)
+            if t_obj <= obj + 1e-4 * slope + 1e-15:
+                cand_w = trial
+                cand_obj = t_obj
+                cand_g = t_g
+                accepted = True
+                break
+            step *= 0.5
+        if not accepted:
+            break
+        s_vec = cand_w - w
+        y_vec = cand_g - g
+        sy = float(np.dot(s_vec, y_vec))
+        ss = float(np.dot(s_vec, s_vec))
+        if sy > 1e-16 and ss > 0.0:
+            step_init = min(max(ss / sy, 1e-6), 1e6)
+        else:
+            step_init = 1.0
+        w = cand_w
+        obj = cand_obj
+        g = cand_g
+        gap = float(np.dot(g, w) - np.min(g))
+        if gap <= tol:
+            converged = True
+            break
+
+    # Clean tiny numerical dust without degrading objective.
+    cleaned = np.where(w < 1e-12, 0.0, w)
+    s_clean = float(np.sum(cleaned))
+    if s_clean > 0.0:
+        cleaned = cleaned / s_clean
+        c_obj, c_g = _obj_and_grad(cleaned)
+        if c_obj <= obj + 1e-11:
+            w = np.where(cleaned == 0.0, 0.0, cleaned)
+            obj = c_obj
+            g = c_g
+            gap = float(np.dot(g, w) - np.min(g))
+
+    return {
+        "weights": w,
+        "objective": float(obj),
+        "duality_gap": float(max(gap, 0.0)),
+        "converged": bool(converged or gap <= tol),
+        "n_iter": int(n_iter),
+        "space": space,
+    }
+
+
 def inner_balanced_log_loss(scores: np.ndarray, y: np.ndarray) -> float:
     """Class-balanced mean log loss for inner-fold hyperparameter selection."""
     yb = y.astype(bool)
@@ -1401,6 +1786,7 @@ def make_burden_arm(
     *,
     regions: Sequence[dict[str, Any]] | None = None,
     standardize: bool = True,
+    include_synonymous: bool = False,
     name: str = "gene_burden",
 ) -> ArmSpec:
     """Build a fold-safe gene and predefined-region burden arm.
@@ -1418,7 +1804,12 @@ def make_burden_arm(
 
     def _build(train_idx: np.ndarray, eval_idx: np.ndarray, y_train: np.ndarray):
         del y_train
-        enc = FT.BurdenEncoder(target_genes=target_genes, regions=regions, standardize=standardize)
+        enc = FT.BurdenEncoder(
+            target_genes=target_genes,
+            regions=regions,
+            standardize=standardize,
+            include_synonymous=include_synonymous,
+        )
         tr_isos = [isolates_seq[int(i)] for i in train_idx]
         ev_isos = [isolates_seq[int(i)] for i in eval_idx]
         X_tr = enc.fit_transform(tr_isos)
@@ -1431,6 +1822,214 @@ def make_burden_arm(
         build_fn=_build,
         expected_n_samples=len(isolates_seq),
     )
+
+
+def make_site_context_arm(
+    isolates_aligned: Sequence[Sequence[dict[str, Any]]],
+    target_genes: Sequence[str],
+    *,
+    window_size: int = 20,
+    window_stride: int = 10,
+    min_site_support: int = 2,
+    min_window_support: int = 2,
+    max_support_margin: int = 0,
+    include_synonymous: bool = False,
+    include_unseen_side_feature: bool = True,
+    standardize: bool = True,
+    name: str = "site_context",
+) -> ArmSpec:
+    """Build a fold-safe residue-site and fixed-window coordinate context arm."""
+    _need(
+        isinstance(isolates_aligned, Sequence)
+        and not isinstance(isolates_aligned, (str, bytes, bytearray)),
+        "site_context arm isolates_aligned must be a sequence in export.samples order",
+    )
+    isolates_seq = tuple(isolates_aligned)
+
+    def _build(train_idx: np.ndarray, eval_idx: np.ndarray, y_train: np.ndarray):
+        del y_train
+        enc = FT.SiteContextEncoder(
+            target_genes=target_genes,
+            window_size=window_size,
+            window_stride=window_stride,
+            min_site_support=min_site_support,
+            min_window_support=min_window_support,
+            max_support_margin=max_support_margin,
+            include_synonymous=include_synonymous,
+            include_unseen_side_feature=include_unseen_side_feature,
+            standardize=standardize,
+        )
+        tr_isos = [isolates_seq[int(i)] for i in train_idx]
+        ev_isos = [isolates_seq[int(i)] for i in eval_idx]
+        X_tr = enc.fit_transform(tr_isos)
+        X_ev = enc.transform(ev_isos)
+        return X_tr, X_ev, enc
+
+    return ArmSpec(
+        name=name,
+        kind="site_context",
+        build_fn=_build,
+        expected_n_samples=len(isolates_seq),
+    )
+
+
+def make_site_position_context_arm(
+    isolates_aligned: Sequence[Sequence[dict[str, Any]]],
+    target_genes: Sequence[str],
+    *,
+    window_size: int = 20,
+    window_stride: int = 10,
+    min_site_support: int = 2,
+    min_window_support: int = 2,
+    max_support_margin: int = 0,
+    gene_lengths: dict[str, int] | None = None,
+    site_conservation: dict[tuple[str, int], float] | None = None,
+    include_synonymous: bool = False,
+    include_unseen_side_feature: bool = True,
+    standardize: bool = True,
+    name: str = "site_position_context",
+) -> ArmSpec:
+    """Build a fold-safe Block 5 site-position context arm."""
+    _need(
+        isinstance(isolates_aligned, Sequence)
+        and not isinstance(isolates_aligned, (str, bytes, bytearray)),
+        "site_position_context arm isolates_aligned must be a sequence in export.samples order",
+    )
+    isolates_seq = tuple(isolates_aligned)
+
+    def _build(train_idx: np.ndarray, eval_idx: np.ndarray, y_train: np.ndarray):
+        del y_train
+        enc = FT.SitePositionContextEncoder(
+            target_genes=target_genes,
+            window_size=window_size,
+            window_stride=window_stride,
+            min_site_support=min_site_support,
+            min_window_support=min_window_support,
+            max_support_margin=max_support_margin,
+            gene_lengths=gene_lengths,
+            site_conservation=site_conservation,
+            include_synonymous=include_synonymous,
+            include_unseen_side_feature=include_unseen_side_feature,
+            standardize=standardize,
+        )
+        tr_isos = [isolates_seq[int(i)] for i in train_idx]
+        ev_isos = [isolates_seq[int(i)] for i in eval_idx]
+        X_tr = enc.fit_transform(tr_isos)
+        X_ev = enc.transform(ev_isos)
+        return X_tr, X_ev, enc
+
+    return ArmSpec(
+        name=name,
+        kind="site_position_context",
+        build_fn=_build,
+        expected_n_samples=len(isolates_seq),
+    )
+
+
+def make_static_3d_pocket_arm(
+    isolates_aligned: Sequence[Sequence[dict[str, Any]]],
+    target_genes: Sequence[str],
+    structure_profiles: dict[str, dict[int, dict[str, float]]] | str | Path,
+    *,
+    pocket_cutoff: float = 6.0,
+    buried_rsa_cutoff: float = 0.20,
+    include_synonymous: bool = False,
+    standardize: bool = True,
+    permute_coords_seed: int | None = None,
+    name: str = "static_3d_pocket",
+) -> ArmSpec:
+    """Build a fold-safe Wave 9B Block 6 static wild-type 3D pocket/burial arm."""
+    _need(
+        isinstance(isolates_aligned, Sequence)
+        and not isinstance(isolates_aligned, (str, bytes, bytearray)),
+        "static_3d_pocket arm isolates_aligned must be a sequence in export.samples order",
+    )
+    isolates_seq = tuple(isolates_aligned)
+
+    def _build(train_idx: np.ndarray, eval_idx: np.ndarray, y_train: np.ndarray):
+        del y_train
+        enc = FT.Static3DPocketEncoder(
+            target_genes=target_genes,
+            structure_profiles=structure_profiles,
+            pocket_cutoff=pocket_cutoff,
+            buried_rsa_cutoff=buried_rsa_cutoff,
+            include_synonymous=include_synonymous,
+            standardize=standardize,
+            permute_coords_seed=permute_coords_seed,
+        )
+        tr_isos = [isolates_seq[int(i)] for i in train_idx]
+        ev_isos = [isolates_seq[int(i)] for i in eval_idx]
+        X_tr = enc.fit_transform(tr_isos)
+        X_ev = enc.transform(ev_isos)
+        return X_tr, X_ev, enc
+
+    return ArmSpec(
+        name=name,
+        kind="static_3d_pocket",
+        build_fn=_build,
+        expected_n_samples=len(isolates_seq),
+    )
+
+
+def make_spatial_3d_kernel_arm(
+    isolates_aligned: Sequence[Sequence[dict[str, Any]]],
+    target_genes: Sequence[str],
+    residue_coords: dict[str, dict[int, Sequence[float]]] | str | Path,
+    *,
+    bandwidths: Sequence[float] = (6.0, 10.0),
+    min_anchor_support: int = 2,
+    max_support_margin: int = 0,
+    row_center_by_gene: bool = True,
+    include_synonymous: bool = False,
+    standardize: bool = True,
+    pca_components: int | None = None,
+    permute_coords_seed: int | None = None,
+    name: str = "spatial_3d_kernel",
+) -> ArmSpec:
+    """Build a fold-safe Wave 9B Block 6 spatial 3D Gaussian-kernel smoothing arm."""
+    _need(
+        isinstance(isolates_aligned, Sequence)
+        and not isinstance(isolates_aligned, (str, bytes, bytearray)),
+        "spatial_3d_kernel arm isolates_aligned must be a sequence in export.samples order",
+    )
+    isolates_seq = tuple(isolates_aligned)
+
+    def _build(train_idx: np.ndarray, eval_idx: np.ndarray, y_train: np.ndarray):
+        del y_train
+        enc = FT.Spatial3DKernelEncoder(
+            target_genes=target_genes,
+            residue_coords=residue_coords,
+            bandwidths=bandwidths,
+            min_anchor_support=min_anchor_support,
+            max_support_margin=max_support_margin,
+            row_center_by_gene=row_center_by_gene,
+            include_synonymous=include_synonymous,
+            standardize=standardize,
+            pca_components=pca_components,
+            permute_coords_seed=permute_coords_seed,
+        )
+        tr_isos = [isolates_seq[int(i)] for i in train_idx]
+        ev_isos = [isolates_seq[int(i)] for i in eval_idx]
+        X_tr = enc.fit_transform(tr_isos)
+        X_ev = enc.transform(ev_isos)
+        return X_tr, X_ev, enc
+
+    return ArmSpec(
+        name=name,
+        kind="spatial_3d_kernel",
+        build_fn=_build,
+        expected_n_samples=len(isolates_seq),
+    )
+
+
+def make_saprot_arm(
+    adapter: FT.SaProtAdapter,
+    *,
+    name: str | None = None,
+) -> ArmSpec:
+    """Build a fold-safe Wave 9B Block 6 structure-aware protein LM arm."""
+    _need(isinstance(adapter, FT.SaProtAdapter), "saprot arm requires a SaProtAdapter")
+    return make_foundation_arm(adapter, name=name or "saprot_3d")
 
 
 def make_foundation_arm(
@@ -1598,6 +2197,513 @@ def _evaluate_arm_fold(
         "intercept": float(refit["intercept"]),
         "converged": bool(refit["converged"]),
         "null_fit": bool(refit["null_fit"]),
+    }
+    return fold_row, te_scores, fit_state
+
+
+def _nearest_grid_value(target: float, grid: Sequence[float]) -> float:
+    log_t = math.log(max(target, 1e-12))
+    return float(min(grid, key=lambda g: (abs(math.log(g) - log_t), -float(g))))
+
+
+def evaluate_block_l2_fold(
+    block_arms: Sequence[ArmSpec],
+    y: np.ndarray,
+    fo: dict[str, Any],
+    inner_k: int,
+    lambda_grid: Sequence[float] = BLOCK_LAMBDA_GRID,
+    tol: float = DEFAULT_TOL,
+    max_iter: int = DEFAULT_MAX_ITER,
+    *,
+    search: str = "auto",
+    max_sweeps: int = 3,
+) -> tuple[dict[str, Any], np.ndarray, dict[str, Any]]:
+    """Run strict zero-leakage inner-CV multi-block L2 tuning and outer-train refit.
+
+    Each component block arm is fitted strictly inside each inner training fold
+    (for block-lambda selection) and refitted strictly on the outer training fold.
+    Outer test rows never inform feature extraction, scaling, block-lambda search,
+    or model weights.
+    """
+    n_blocks = len(block_arms)
+    _need(n_blocks >= 1, "evaluate_block_l2_fold requires at least one block arm")
+    _need(search in ("auto", "grid", "coordinate"), "search must be 'auto', 'grid', or 'coordinate'")
+    _need(_is_strict_int(max_sweeps) and max_sweeps >= 1, "max_sweeps must be >= 1")
+    lam_grid = tuple(float(x) for x in lambda_grid)
+    _need(len(lam_grid) > 0 and all(x > 0.0 and math.isfinite(x) for x in lam_grid), "invalid lambda_grid")
+
+    train_mask = fo["train"]
+    test_mask = fo["test"]
+    inner = fo["inner"]
+    tr_idx = np.flatnonzero(train_mask)
+    te_idx = np.flatnonzero(test_mask)
+    local_pos = {int(g_i): l_i for l_i, g_i in enumerate(tr_idx)}
+
+    # Fit every block encoder strictly inside each inner training fold once, caching per-block Grams.
+    inner_cache: list[dict[str, Any]] = []
+    block_width_sums = [0] * n_blocks
+    for j in range(inner_k):
+        in_tr = np.flatnonzero(train_mask & (inner != j))
+        in_va = np.flatnonzero(train_mask & (inner == j))
+        y_in_tr = y[in_tr]
+        tr_blocks: list[np.ndarray] = []
+        va_blocks: list[np.ndarray] = []
+        for b_idx, arm in enumerate(block_arms):
+            X_b_tr, X_b_va, _ = arm.fit_transform_pair(in_tr, in_va, y_in_tr)
+            tr_blocks.append(X_b_tr)
+            va_blocks.append(X_b_va)
+            block_width_sums[b_idx] += int(X_b_tr.shape[1])
+        total_p = sum(b.shape[1] for b in tr_blocks)
+        nonempty_tr = [b for b in tr_blocks if b.shape[1] > 0]
+        nonempty_va = [b for b in va_blocks if b.shape[1] > 0]
+        X_in_tr_cat = (
+            np.ascontiguousarray(np.concatenate(nonempty_tr, axis=1), dtype=np.float64)
+            if nonempty_tr
+            else np.zeros((in_tr.shape[0], 0), dtype=np.float64)
+        )
+        X_in_va_cat = (
+            np.ascontiguousarray(np.concatenate(nonempty_va, axis=1), dtype=np.float64)
+            if nonempty_va
+            else np.zeros((in_va.shape[0], 0), dtype=np.float64)
+        )
+        use_grams = total_p > in_tr.shape[0]
+        b_grams: list[np.ndarray | None] | None = (
+            [(b @ b.T if b.shape[1] > 0 else None) for b in tr_blocks] if use_grams else None
+        )
+        inner_cache.append({
+            "tr_blocks": tr_blocks,
+            "va_blocks": va_blocks,
+            "X_tr_cat": X_in_tr_cat,
+            "X_va_cat": X_in_va_cat,
+            "block_grams": b_grams,
+            "y_in_tr": y_in_tr,
+            "va_local": np.array([local_pos[int(g_i)] for g_i in in_va], dtype=np.int64),
+            "prev_rate": float(np.sum(y_in_tr)) / float(in_tr.shape[0]),
+        })
+
+    eval_memo: dict[tuple[float, ...], tuple[tuple[float, float, tuple[float, ...]], bool]] = {}
+
+    def _score_candidate(lams: tuple[float, ...]) -> tuple[tuple[float, float, tuple[float, ...]], bool]:
+        if lams in eval_memo:
+            return eval_memo[lams]
+        pooled_preds = np.full(tr_idx.shape[0], np.nan, dtype=np.float64)
+        all_conv = True
+        for entry in inner_cache:
+            fit_j = fit_block_l2_logistic(
+                entry["tr_blocks"],
+                entry["y_in_tr"],
+                lams,
+                tol=tol,
+                max_iter=max_iter,
+                block_grams=entry["block_grams"],
+                X_concat=entry["X_tr_cat"],
+            )
+            if not fit_j["converged"]:
+                all_conv = False
+            if fit_j["null_fit"]:
+                preds = np.full(entry["va_local"].shape[0], entry["prev_rate"], dtype=np.float64)
+            else:
+                preds = predict_l2_logistic(entry["X_va_cat"], fit_j["coef"], fit_j["intercept"])
+            pooled_preds[entry["va_local"]] = preds
+        loss = round(inner_balanced_log_loss(pooled_preds, y[tr_idx]), 12)
+        reg_sum = round(sum(math.log(x) for x in lams), 12)
+        key = (loss, -reg_sum, tuple(-round(x, 12) for x in lams))
+        res = (key, all_conv)
+        eval_memo[lams] = res
+        return res
+
+    mode = ("grid" if n_blocks <= 2 else "coordinate") if search == "auto" else search
+
+    if mode == "grid":
+        # Cartesian product over lambda_grid^n_blocks.
+        candidates: list[tuple[float, ...]] = [()]
+        for _ in range(n_blocks):
+            candidates = [prefix + (lam,) for prefix in candidates for lam in lam_grid]
+        for cand in candidates:
+            _score_candidate(cand)
+    else:
+        lam_hi = max(lam_grid)
+        # Anchor 1: isotropic diagonal (contains flat hybrid exactly).
+        for lam in lam_grid:
+            _score_candidate((lam,) * n_blocks)
+
+        # Anchor 2: dimension-scaled diagonal equalizing per-block trace prior.
+        mean_widths = [max(w / float(max(inner_k, 1)), 1.0) for w in block_width_sums]
+        min_w = min(mean_widths)
+        for lam in lam_grid:
+            scaled = tuple(_nearest_grid_value(lam * (w / min_w), lam_grid) for w in mean_widths)
+            _score_candidate(scaled)
+
+        # Anchor 3: single-block-dominant anchors (each block active while others shrunk at lam_hi).
+        best_single: list[float] = []
+        for b_idx in range(n_blocks):
+            best_b_key = None
+            best_b_lam = lam_hi
+            best_b_conv = False
+            for lam in lam_grid:
+                cand_list = [lam_hi] * n_blocks
+                cand_list[b_idx] = lam
+                cand_t = tuple(cand_list)
+                key, conv = _score_candidate(cand_t)
+                if conv and (not best_b_conv or best_b_key is None or key < best_b_key):
+                    best_b_key = key
+                    best_b_lam = lam
+                    best_b_conv = True
+                elif not best_b_conv and (best_b_key is None or key < best_b_key):
+                    best_b_key = key
+                    best_b_lam = lam
+            best_single.append(best_b_lam)
+
+        # Anchor 4: combined standalone-optimal anchor.
+        _score_candidate(tuple(best_single))
+
+        # Pick best converged anchor (or best overall if none converged) to initialize cyclic sweeps.
+        conv_items = [(k, lams) for lams, (k, c) in eval_memo.items() if c]
+        if conv_items:
+            cur_key, cur_lams = min(conv_items, key=lambda item: item[0])
+            cur_conv = True
+        else:
+            cur_key, cur_lams = min(((k, lams) for lams, (k, _) in eval_memo.items()), key=lambda item: item[0])
+            cur_conv = False
+
+        cur_list = list(cur_lams)
+        for _ in range(max_sweeps):
+            changed = False
+            for b_idx in range(n_blocks):
+                best_g_key = cur_key
+                best_g_lam = cur_list[b_idx]
+                best_g_conv = cur_conv
+                for lam in lam_grid:
+                    trial_list = list(cur_list)
+                    trial_list[b_idx] = lam
+                    trial_t = tuple(trial_list)
+                    t_key, t_conv = _score_candidate(trial_t)
+                    if t_conv and (not best_g_conv or t_key < best_g_key):
+                        best_g_key = t_key
+                        best_g_lam = lam
+                        best_g_conv = True
+                    elif not best_g_conv and not t_conv and t_key < best_g_key:
+                        best_g_key = t_key
+                        best_g_lam = lam
+                if best_g_lam != cur_list[b_idx] or (best_g_conv and not cur_conv):
+                    cur_list[b_idx] = best_g_lam
+                    cur_key = best_g_key
+                    cur_conv = best_g_conv
+                    changed = True
+            if not changed:
+                break
+
+    conv_all = [(k, lams) for lams, (k, c) in eval_memo.items() if c]
+    inner_failed_points = int(sum(1 for _, c in eval_memo.values() if not c))
+    inner_all_failed = int(len(conv_all) == 0)
+    if conv_all:
+        _, picked_lambdas = min(conv_all, key=lambda item: item[0])
+    else:
+        _, picked_lambdas = min(((k, lams) for lams, (k, _) in eval_memo.items()), key=lambda item: item[0])
+
+    # Outer-fold refit strictly on outer training rows, then predict outer test rows.
+    outer_tr_blocks: list[np.ndarray] = []
+    outer_te_blocks: list[np.ndarray] = []
+    fitted_encoders: dict[str, Any] = {}
+    for arm in block_arms:
+        X_tr_b, X_te_b, enc_b = arm.fit_transform_pair(tr_idx, te_idx, y[tr_idx])
+        outer_tr_blocks.append(X_tr_b)
+        outer_te_blocks.append(X_te_b)
+        fitted_encoders[arm.name] = enc_b
+
+    nonempty_outer_te = [b for b in outer_te_blocks if b.shape[1] > 0]
+    X_te_cat = (
+        np.ascontiguousarray(np.concatenate(nonempty_outer_te, axis=1), dtype=np.float64)
+        if nonempty_outer_te
+        else np.zeros((te_idx.shape[0], 0), dtype=np.float64)
+    )
+    refit = fit_block_l2_logistic(outer_tr_blocks, y[tr_idx], picked_lambdas, tol=tol, max_iter=max_iter)
+    if refit["null_fit"]:
+        te_scores = np.full(te_idx.shape[0], float(np.sum(y[tr_idx])) / float(tr_idx.shape[0]), dtype=np.float64)
+        constant = 1
+    else:
+        te_scores = predict_l2_logistic(X_te_cat, refit["coef"], refit["intercept"])
+        constant = 0
+
+    fold_row = {
+        "fold": int(fo["fold"]),
+        "train": int(tr_idx.shape[0]),
+        "train_resistant": int(np.sum(y[tr_idx])),
+        "test": int(te_idx.shape[0]),
+        "test_resistant": int(np.sum(y[te_idx])),
+        "n_features": int(sum(b.shape[1] for b in outer_tr_blocks)),
+        "picked_lambdas": [float(x) for x in picked_lambdas],
+        "block_widths": [int(b.shape[1]) for b in outer_tr_blocks],
+        "evaluated_candidates": int(len(eval_memo)),
+        "converged": int(refit["converged"]),
+        "null_fit": int(refit["null_fit"]),
+        "constant": constant,
+        "inner_failed_grid_points": inner_failed_points,
+        "inner_all_grid_failed": inner_all_failed,
+        "calls": fold_calls(te_scores, y[te_idx]),
+    }
+    fit_state = {
+        "fold": int(fo["fold"]),
+        "picked_lambdas": tuple(picked_lambdas),
+        "block_widths": tuple(int(b.shape[1]) for b in outer_tr_blocks),
+        "encoders": fitted_encoders,
+        "coef": refit["coef"].copy(),
+        "intercept": float(refit["intercept"]),
+        "converged": bool(refit["converged"]),
+        "null_fit": bool(refit["null_fit"]),
+    }
+    return fold_row, te_scores, fit_state
+
+
+def _pick_lambda_from_oof(
+    pooled_preds: np.ndarray,
+    y_sub: np.ndarray,
+    lambda_grid: Sequence[float],
+    failed_flags: Sequence[bool],
+) -> tuple[float, int, int]:
+    """Select lambda minimizing pooled balanced log loss (ties to larger lambda)."""
+    best_choice: tuple[tuple[float, float], int] | None = None
+    for li, lam in enumerate(lambda_grid):
+        if failed_flags[li]:
+            continue
+        loss = round(inner_balanced_log_loss(pooled_preds[li], y_sub), 12)
+        key = (loss, -round(float(lam), 12))
+        if best_choice is None or key < best_choice[0]:
+            best_choice = (key, li)
+    n_failed = int(sum(1 for f in failed_flags if f))
+    all_failed = int(best_choice is None)
+    if best_choice is None:
+        for li, lam in enumerate(lambda_grid):
+            loss = round(inner_balanced_log_loss(pooled_preds[li], y_sub), 12)
+            key = (loss, -round(float(lam), 12))
+            if best_choice is None or key < best_choice[0]:
+                best_choice = (key, li)
+    assert best_choice is not None
+    return float(lambda_grid[best_choice[1]]), n_failed, all_failed
+
+
+def _strict_nested_arm_oof_and_outer(
+    arm: ArmSpec,
+    y: np.ndarray,
+    fo: dict[str, Any],
+    inner_k: int,
+    lambda_grid: Sequence[float],
+    tol: float,
+    max_iter: int,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any], dict[str, Any]]:
+    """Compute strict nested OOF probabilities on outer-train and outer-test scores for one arm.
+
+    When `inner_k >= 3`, for every held-out inner fold `j`, lambda_{j} is chosen
+    strictly via `(inner_k - 1)`-fold inner-inner CV on `inner != j`, eliminating
+    even inner-fold lambda-selection optimism from the OOF meta-features.
+    """
+    train_mask = fo["train"]
+    test_mask = fo["test"]
+    inner = fo["inner"]
+    tr_idx = np.flatnonzero(train_mask)
+    te_idx = np.flatnonzero(test_mask)
+    local_pos = {int(g_i): l_i for l_i, g_i in enumerate(tr_idx)}
+    n_lam = len(lambda_grid)
+
+    # First run standard inner_k-fold CV on outer-train (for outer refit lambda + fallback OOF).
+    pooled_inner = np.full((n_lam, tr_idx.shape[0]), np.nan, dtype=np.float64)
+    inner_failed = [False] * n_lam
+    per_fold_preds: list[tuple[np.ndarray, np.ndarray]] = []
+    for j in range(inner_k):
+        in_tr = np.flatnonzero(train_mask & (inner != j))
+        in_va = np.flatnonzero(train_mask & (inner == j))
+        X_in_tr, X_in_va, _ = arm.fit_transform_pair(in_tr, in_va, y[in_tr])
+        gram = (X_in_tr @ X_in_tr.T) if X_in_tr.shape[1] > X_in_tr.shape[0] else None
+        va_local = np.array([local_pos[int(g_i)] for g_i in in_va], dtype=np.int64)
+        prev_rate = float(np.sum(y[in_tr])) / float(in_tr.shape[0])
+        fold_lam_preds = np.empty((n_lam, in_va.shape[0]), dtype=np.float64)
+        for li, lam in enumerate(lambda_grid):
+            fit_j = fit_l2_logistic(X_in_tr, y[in_tr], lam, tol=tol, max_iter=max_iter, gram=gram)
+            if not fit_j["converged"]:
+                inner_failed[li] = True
+            if fit_j["null_fit"]:
+                preds = np.full(in_va.shape[0], prev_rate, dtype=np.float64)
+            else:
+                preds = predict_l2_logistic(X_in_va, fit_j["coef"], fit_j["intercept"])
+            pooled_inner[li, va_local] = preds
+            fold_lam_preds[li] = preds
+        per_fold_preds.append((va_local, fold_lam_preds))
+
+    picked_outer_lam, inner_failed_pts, inner_all_failed = _pick_lambda_from_oof(
+        pooled_inner, y[tr_idx], lambda_grid, inner_failed
+    )
+
+    # Strict nested inner-inner CV for honest OOF meta-features when inner_k >= 3.
+    oof_preds = np.full(tr_idx.shape[0], np.nan, dtype=np.float64)
+    nested_lambdas: list[float] = []
+    if inner_k >= 3:
+        # When inner_k == 3, inner-inner train sets are single inner folds a in {0, 1, 2};
+        # cache single-fold fits once and evaluate on each other fold b != a.
+        pair_preds: dict[tuple[int, int], tuple[np.ndarray, list[bool]]] = {}
+        if inner_k == 3:
+            for a in range(inner_k):
+                a_idx = np.flatnonzero(train_mask & (inner == a))
+                other_idx = np.flatnonzero(train_mask & (inner != a))
+                X_a, X_other, _ = arm.fit_transform_pair(a_idx, other_idx, y[a_idx])
+                gram_a = (X_a @ X_a.T) if X_a.shape[1] > X_a.shape[0] else None
+                prev_a = float(np.sum(y[a_idx])) / float(a_idx.shape[0])
+                other_inner = inner[other_idx]
+                preds_other = np.empty((n_lam, other_idx.shape[0]), dtype=np.float64)
+                failed_a = [False] * n_lam
+                for li, lam in enumerate(lambda_grid):
+                    fit_a = fit_l2_logistic(X_a, y[a_idx], lam, tol=tol, max_iter=max_iter, gram=gram_a)
+                    if not fit_a["converged"]:
+                        failed_a[li] = True
+                    if fit_a["null_fit"]:
+                        preds_other[li] = np.full(other_idx.shape[0], prev_a, dtype=np.float64)
+                    else:
+                        preds_other[li] = predict_l2_logistic(X_other, fit_a["coef"], fit_a["intercept"])
+                for b in range(inner_k):
+                    if b != a:
+                        mask_b = other_inner == b
+                        pair_preds[(a, b)] = (preds_other[:, mask_b], list(failed_a))
+
+        for j in range(inner_k):
+            other_folds = [k for k in range(inner_k) if k != j]
+            sub_idx = np.flatnonzero(train_mask & (inner != j))
+            sub_local = {int(g_i): l_i for l_i, g_i in enumerate(sub_idx)}
+            ii_pooled = np.full((n_lam, sub_idx.shape[0]), np.nan, dtype=np.float64)
+            ii_failed = [False] * n_lam
+            if inner_k == 3:
+                f_a, f_b = other_folds[0], other_folds[1]
+                for src, dst in ((f_a, f_b), (f_b, f_a)):
+                    dst_idx = np.flatnonzero(train_mask & (inner == dst))
+                    dst_loc = np.array([sub_local[int(g_i)] for g_i in dst_idx], dtype=np.int64)
+                    p_sd, fail_sd = pair_preds[(src, dst)]
+                    ii_pooled[:, dst_loc] = p_sd
+                    for li in range(n_lam):
+                        if fail_sd[li]:
+                            ii_failed[li] = True
+            else:
+                for k in other_folds:
+                    ii_tr = np.flatnonzero(train_mask & (inner != j) & (inner != k))
+                    ii_va = np.flatnonzero(train_mask & (inner == k))
+                    X_ii_tr, X_ii_va, _ = arm.fit_transform_pair(ii_tr, ii_va, y[ii_tr])
+                    gram_ii = (X_ii_tr @ X_ii_tr.T) if X_ii_tr.shape[1] > X_ii_tr.shape[0] else None
+                    prev_ii = float(np.sum(y[ii_tr])) / float(ii_tr.shape[0])
+                    va_loc_ii = np.array([sub_local[int(g_i)] for g_i in ii_va], dtype=np.int64)
+                    for li, lam in enumerate(lambda_grid):
+                        fit_ii = fit_l2_logistic(X_ii_tr, y[ii_tr], lam, tol=tol, max_iter=max_iter, gram=gram_ii)
+                        if not fit_ii["converged"]:
+                            ii_failed[li] = True
+                        if fit_ii["null_fit"]:
+                            p_ii = np.full(ii_va.shape[0], prev_ii, dtype=np.float64)
+                        else:
+                            p_ii = predict_l2_logistic(X_ii_va, fit_ii["coef"], fit_ii["intercept"])
+                        ii_pooled[li, va_loc_ii] = p_ii
+
+            lam_j, _, _ = _pick_lambda_from_oof(ii_pooled, y[sub_idx], lambda_grid, ii_failed)
+            nested_lambdas.append(lam_j)
+            li_j = list(lambda_grid).index(lam_j)
+            va_local, fold_lam_preds = per_fold_preds[j]
+            oof_preds[va_local] = fold_lam_preds[li_j]
+    else:
+        li_outer = list(lambda_grid).index(picked_outer_lam)
+        oof_preds[:] = pooled_inner[li_outer]
+        nested_lambdas = [picked_outer_lam] * inner_k
+
+    # Outer-train refit and outer-test prediction (bit-for-bit identical to _evaluate_arm_fold).
+    X_tr, X_te, fitted_encoder = arm.fit_transform_pair(tr_idx, te_idx, y[tr_idx])
+    refit = fit_l2_logistic(X_tr, y[tr_idx], picked_outer_lam, tol=tol, max_iter=max_iter)
+    if refit["null_fit"]:
+        te_scores = np.full(te_idx.shape[0], float(np.sum(y[tr_idx])) / float(tr_idx.shape[0]), dtype=np.float64)
+        constant = 1
+    else:
+        te_scores = predict_l2_logistic(X_te, refit["coef"], refit["intercept"])
+        constant = 0
+
+    base_row = {
+        "fold": int(fo["fold"]),
+        "n_features": int(X_tr.shape[1]),
+        "picked_lambda": picked_outer_lam,
+        "nested_inner_lambdas": nested_lambdas,
+        "converged": int(refit["converged"]),
+        "null_fit": int(refit["null_fit"]),
+        "constant": constant,
+        "inner_failed_grid_points": inner_failed_pts,
+        "inner_all_grid_failed": inner_all_failed,
+        "calls": fold_calls(te_scores, y[te_idx]),
+    }
+    base_state = {
+        "picked_lambda": picked_outer_lam,
+        "nested_inner_lambdas": tuple(nested_lambdas),
+        "encoder": fitted_encoder,
+        "coef": refit["coef"].copy(),
+        "intercept": float(refit["intercept"]),
+        "converged": bool(refit["converged"]),
+        "null_fit": bool(refit["null_fit"]),
+    }
+    return oof_preds, te_scores, base_row, base_state
+
+
+def evaluate_simplex_stack_fold(
+    base_arms: Sequence[ArmSpec],
+    y: np.ndarray,
+    fo: dict[str, Any],
+    inner_k: int,
+    lambda_grid: Sequence[float] = DEFAULT_LAMBDA_GRID,
+    tol: float = DEFAULT_TOL,
+    max_iter: int = DEFAULT_MAX_ITER,
+    *,
+    space: str = "logit",
+    clip: float = LOSS_CLIP,
+    precomputed_base: dict[str, tuple[np.ndarray, np.ndarray, dict[str, Any], dict[str, Any]]] | None = None,
+) -> tuple[dict[str, Any], np.ndarray, dict[str, Any]]:
+    """Run strict nested OOF convex simplex stacking across `base_arms` inside outer fold `fo`."""
+    n_arms = len(base_arms)
+    _need(n_arms >= 2, "evaluate_simplex_stack_fold requires at least two base arms")
+    tr_idx = np.flatnonzero(fo["train"])
+    te_idx = np.flatnonzero(fo["test"])
+
+    P_oof = np.empty((tr_idx.shape[0], n_arms), dtype=np.float64)
+    P_test = np.empty((te_idx.shape[0], n_arms), dtype=np.float64)
+    base_rows: dict[str, dict[str, Any]] = {}
+    base_states: dict[str, dict[str, Any]] = {}
+
+    for m_idx, arm in enumerate(base_arms):
+        if precomputed_base is not None and arm.name in precomputed_base:
+            oof_m, te_m, row_m, state_m = precomputed_base[arm.name]
+        else:
+            oof_m, te_m, row_m, state_m = _strict_nested_arm_oof_and_outer(
+                arm, y, fo, inner_k, lambda_grid, tol, max_iter
+            )
+        P_oof[:, m_idx] = oof_m
+        P_test[:, m_idx] = te_m
+        base_rows[arm.name] = row_m
+        base_states[arm.name] = state_m
+
+    stack_fit = fit_simplex_weights(P_oof, y[tr_idx], space=space, clip=clip)
+    te_scores = predict_simplex_stack(P_test, stack_fit["weights"], space=space, clip=clip)
+
+    fold_row = {
+        "fold": int(fo["fold"]),
+        "train": int(tr_idx.shape[0]),
+        "train_resistant": int(np.sum(y[tr_idx])),
+        "test": int(te_idx.shape[0]),
+        "test_resistant": int(np.sum(y[te_idx])),
+        "n_base_arms": int(n_arms),
+        "space": space,
+        "simplex_weights": [round(float(w), 12) for w in stack_fit["weights"]],
+        "oof_objective": float(stack_fit["objective"]),
+        "duality_gap": float(stack_fit["duality_gap"]),
+        "converged": int(stack_fit["converged"]),
+        "calls": fold_calls(te_scores, y[te_idx]),
+    }
+    fit_state = {
+        "fold": int(fo["fold"]),
+        "space": space,
+        "weights": stack_fit["weights"].copy(),
+        "oof_objective": float(stack_fit["objective"]),
+        "duality_gap": float(stack_fit["duality_gap"]),
+        "converged": bool(stack_fit["converged"]),
+        "base_states": base_states,
+        "base_rows": base_rows,
+        "P_oof": P_oof.copy(),
     }
     return fold_row, te_scores, fit_state
 

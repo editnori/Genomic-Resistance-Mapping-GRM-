@@ -3398,6 +3398,58 @@ class PretrainedExecutionAndProjectionTests(unittest.TestCase):
                         with self.assertRaises(KeyError):
                             project_fn(base_records + [broken])
 
+    def test_amrfinderplus_catalog_v2_opt_in_token_folding_and_overrides(self) -> None:
+        """Default rev14 AMRFinderPlus parser leaves underscore/space mismatch untouched;
+        opt-in catalog_v2 folds spaces/underscores and applies caller-supplied species/symbol overrides."""
+        gid = synthetic_genome_ids(1, seed=8081)[0]
+        tok_fus, tok_ov = synthetic_determinants(2, seed=8081)
+        hdr = "Element symbol\tElement type\tElement subtype\tScope\tMethod\tClass\tSubclass\n"
+        tsv_fus = hdr + f"{tok_fus}\tAMR\tPOINT\tcore\tPOINTX\tFUSIDIC_ACID\tFUSIDIC_ACID\n"
+        mark_fus = make_finished_run_mark(tsv_fus)
+
+        # Default (catalog_v2=False): FUSIDIC_ACID does NOT match FUSIDIC ACID (rev14 parity).
+        rec_rev14 = parse_amrfinderplus_tsv(
+            tsv_fus, gid, "staphylococcus_aureus", ["FUSIDIC ACID"], "tool_default",
+            finished_mark=mark_fus,
+        )[0]
+        self.assertEqual(rec_rev14["call"], "S")
+
+        # Opt-in catalog_v2=True: folds underscore/space so FUSIDIC_ACID matches FUSIDIC ACID.
+        rec_v2 = parse_amrfinderplus_tsv(
+            tsv_fus, gid, "staphylococcus_aureus", ["FUSIDIC ACID"], "tool_default",
+            finished_mark=mark_fus,
+            catalog_v2=True,
+        )[0]
+        self.assertEqual(rec_v2["call"], "R")
+
+        # Species/symbol override only fires when catalog_v2=True and species+symbol match.
+        tsv_ov = hdr + f"{tok_ov}\tAMR\tAMR\tcore\tEXACTX\tAMINOGLYCOSIDE\tGENTAMICIN\n"
+        mark_ov = make_finished_run_mark(tsv_ov)
+        overrides = {("escherichia_coli", tok_ov): ("TOBRAMYCIN",)}
+        rec_ov_off = parse_amrfinderplus_tsv(
+            tsv_ov, gid, "escherichia_coli", ["TOBRAMYCIN"], "tool_default",
+            finished_mark=mark_ov,
+            catalog_v2=False,
+            species_symbol_overrides=overrides,
+        )[0]
+        self.assertEqual(rec_ov_off["call"], "S")
+
+        rec_ov_on = parse_amrfinderplus_tsv(
+            tsv_ov, gid, "escherichia_coli", ["TOBRAMYCIN"], "tool_default",
+            finished_mark=mark_ov,
+            catalog_v2=True,
+            species_symbol_overrides=overrides,
+        )[0]
+        self.assertEqual(rec_ov_on["call"], "R")
+
+        rec_ov_wrong_sp = parse_amrfinderplus_tsv(
+            tsv_ov, gid, "klebsiella_pneumoniae", ["TOBRAMYCIN"], "tool_default",
+            finished_mark=mark_ov,
+            catalog_v2=True,
+            species_symbol_overrides=overrides,
+        )[0]
+        self.assertEqual(rec_ov_wrong_sp["call"], "S")
+
 
 if __name__ == "__main__":
     unittest.main()

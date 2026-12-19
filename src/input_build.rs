@@ -39,6 +39,8 @@ pub const BUILD_FORMAT: &str = "grm-c3-build-1";
 pub const MATRIX_SUPPORT: u32 = 2;
 /// The nucleotide k of the counts and unitig arms.
 pub const K: usize = 31;
+/// The short nucleotide k of the opt-in Wave 8B multi-scale `k15-k31` union arm.
+pub const K15: usize = 15;
 /// A genome's 31-mer enters the counts arm at this many copies.
 pub const MIN_COUNT: u32 = 2;
 /// The amino-acid k (the lead's ruling on question 5).
@@ -56,6 +58,8 @@ pub enum Kind {
     Counts,
     Aa,
     Unitigs,
+    /// Opt-in Wave 8B canonical 15-mer presence matrix for `--exp-inputs k15-k31`.
+    K15,
 }
 
 impl Kind {
@@ -64,6 +68,7 @@ impl Kind {
             Kind::Counts => "counts",
             Kind::Aa => "aa",
             Kind::Unitigs => "unitigs",
+            Kind::K15 => "k15",
         }
     }
 
@@ -73,6 +78,7 @@ impl Kind {
             Kind::Counts => K,
             Kind::Aa => AA_SPACE_K,
             Kind::Unitigs => UNITIG_SPACE_K,
+            Kind::K15 => K15,
         }
     }
 }
@@ -94,6 +100,17 @@ pub enum Graph {
 /// floor raised.
 pub fn count_values(path: &Path, space: &KmerSpace) -> Result<Vec<u64>> {
     Ok(kset::count_file(path, space, MIN_COUNT)?.0)
+}
+
+/// Every distinct canonical 15-mer present (>= 1 copy) in a genome assembly,
+/// mixed and sorted: strictly label-free multi-scale `k = 15` presence vector.
+pub fn k15_values(path: &Path, space: &KmerSpace) -> Result<Vec<u64>> {
+    ensure!(
+        space.k == K15,
+        "k15_values requires k={K15}, got {}",
+        space.k
+    );
+    Ok(kset::count_file(path, space, 1)?.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -794,6 +811,22 @@ pub fn build(req: &Request) -> Result<Build> {
             b.values_summed = got.iter().map(|x| x.0 as u64).sum();
             b.proteins = Some(got.iter().map(|x| x.1 as u64).sum());
         }
+        Kind::K15 => {
+            let got: Vec<usize> = req
+                .genomes
+                .par_iter()
+                .zip(&paths)
+                .map(|(g, p)| {
+                    let v = k15_values(&crate::bvbrc::fasta_path(req.fasta_dir, g), &space)?;
+                    kset::write(p, g, &space, &v)?;
+                    Ok(v.len())
+                })
+                .collect::<Result<_>>()?;
+            for (g, c) in req.genomes.iter().zip(&got) {
+                rows.push(format!("{g}\t{c}"));
+            }
+            b.values_summed = got.iter().map(|&c| c as u64).sum();
+        }
         Kind::Unitigs => {
             let species_ksets: Vec<PathBuf> = req
                 .genomes
@@ -859,6 +892,7 @@ pub fn build(req: &Request) -> Result<Build> {
         Kind::Counts => "genome\tkmers_count_2",
         Kind::Aa => "genome\taa_10mers\tproteins",
         Kind::Unitigs => "genome\tunitigs_held\tunitigs_in_part\tkmers_without_unitig",
+        Kind::K15 => "genome\tkmers_15",
     };
     std::fs::write(
         req.out.join(GENOMES_FILE),
@@ -1507,5 +1541,80 @@ mod tests {
         })
         .collect();
         assert_eq!(parts(&t, &space), want_parts);
+    }
+
+    #[test]
+    fn k15_build_extracts_exact_canonical_15mers_and_builds_label_free_matrix() {
+        let dir = tmp("k15");
+        let fasta_dir = dir.join("fasta");
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&fasta_dir).unwrap();
+        let backbone = seq(240, 881);
+        let alt_chunk = seq(60, 882);
+        let genomes = vec![
+            "syn_g0".to_string(),
+            "syn_g1".to_string(),
+            "syn_g2".to_string(),
+            "syn_g3".to_string(),
+        ];
+        // Genomes 0 & 1 carry alt_chunk; genomes 2 & 3 carry only backbone (with flanking SNP).
+        let mut alt_back = backbone.clone().into_bytes();
+        alt_back[120] = if alt_back[120] == b'A' { b'C' } else { b'A' };
+        let alt_back = String::from_utf8(alt_back).unwrap();
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+        let write_gz = |path: PathBuf, content: &str| {
+            let file = std::fs::File::create(path).unwrap();
+            let mut enc = GzEncoder::new(file, Compression::fast());
+            enc.write_all(content.as_bytes()).unwrap();
+            enc.finish().unwrap();
+        };
+        write_gz(
+            fasta_dir.join("syn_g0.fna.gz"),
+            &format!(">c0\n{backbone}{alt_chunk}\n"),
+        );
+        write_gz(
+            fasta_dir.join("syn_g1.fna.gz"),
+            &format!(">c0\n{backbone}{alt_chunk}\n"),
+        );
+        write_gz(
+            fasta_dir.join("syn_g2.fna.gz"),
+            &format!(">c0\n{alt_back}\n"),
+        );
+        write_gz(
+            fasta_dir.join("syn_g3.fna.gz"),
+            &format!(">c0\n{alt_back}\n"),
+        );
+
+        let space15 = KmerSpace::new(K15);
+        let v0 = k15_values(&fasta_dir.join("syn_g0.fna.gz"), &space15).unwrap();
+        let full0 = format!("{backbone}{alt_chunk}");
+        let mut expect0: BTreeSet<String> = BTreeSet::new();
+        for w in full0.as_bytes().windows(K15) {
+            let s = std::str::from_utf8(w).unwrap().to_string();
+            let r = rc(&s);
+            expect0.insert(if s <= r { s } else { r });
+        }
+        assert_eq!(v0.len(), expect0.len());
+
+        let req = Request {
+            kind: Kind::K15,
+            species: "synthetic_species",
+            genomes: &genomes,
+            fasta_dir: &fasta_dir,
+            kset_dir: &dir,
+            proteins: None,
+            graph: Graph::Grm,
+            outside: None,
+            out: &out_dir,
+        };
+        let built = build(&req).unwrap();
+        assert_eq!(built.kind, "k15");
+        assert_eq!(built.space_k, K15);
+        assert!(built.matrix_patterns >= 1);
+        let (mat, loaded) = load(&out_dir).unwrap();
+        assert_eq!(loaded.kind, "k15");
+        assert_eq!(mat.summary.genomes, genomes);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

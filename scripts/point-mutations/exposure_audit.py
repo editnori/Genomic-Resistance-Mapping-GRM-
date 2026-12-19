@@ -43,7 +43,7 @@ from typing import Any
 
 FORMAT = "grm-rep-exposure-v1"
 
-ALLOWED_MODEL_FAMILIES = frozenset({"esm2", "evo2", "prokbert", "bacformer"})
+ALLOWED_MODEL_FAMILIES = frozenset({"esm2", "evo2", "prokbert", "bacformer", "saprot"})
 
 EXCLUDED_MODEL_FAMILIES = {
     "alphagenome2": (

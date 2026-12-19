@@ -72,6 +72,9 @@ pub enum Arm {
     K31Aa,
     /// The unitigs of the species' graph, in K31's place.
     Unitigs,
+    /// Opt-in Wave 8B multi-scale `k = 15 + 31` union (K15 rows, then K31 rows),
+    /// paired with union lineage-stratified CMH screening inside each fit.
+    K15K31Union,
 }
 
 impl Arm {
@@ -82,6 +85,7 @@ impl Arm {
             Arm::K31Counts => "k31-counts",
             Arm::K31Aa => "k31-aa",
             Arm::Unitigs => "unitigs",
+            Arm::K15K31Union => "k15-k31",
         }
     }
 
@@ -92,7 +96,15 @@ impl Arm {
 
     /// Whether the arm joins a block before K31's rows.
     pub fn joined(self) -> bool {
-        matches!(self, Arm::K31Program | Arm::K31Counts | Arm::K31Aa)
+        matches!(
+            self,
+            Arm::K31Program | Arm::K31Counts | Arm::K31Aa | Arm::K15K31Union
+        )
+    }
+
+    /// Whether the arm automatically enables union lineage-stratified CMH screening.
+    pub fn uses_union_cmh(self) -> bool {
+        matches!(self, Arm::K15K31Union)
     }
 
     /// The label-free build a matrix arm reads.
@@ -101,6 +113,7 @@ impl Arm {
             Arm::K31Counts => Some(Kind::Counts),
             Arm::K31Aa => Some(Kind::Aa),
             Arm::Unitigs => Some(Kind::Unitigs),
+            Arm::K15K31Union => Some(Kind::K15),
             Arm::Program | Arm::K31Program => None,
         }
     }
@@ -267,6 +280,12 @@ pub fn active() -> Option<Settings> {
         return Some(s);
     }
     SINK.get().cloned()
+}
+
+/// Whether the opt-in Wave 8B `k15-k31` union arm (with union CMH screening) is active.
+/// Always `false` in unflagged default rev14 runs.
+pub fn union_cmh_active() -> bool {
+    active().is_some_and(|s| s.arm.uses_union_cmh())
 }
 
 /// Runs `f` with `settings` as this thread's input arm: tests only.
@@ -836,6 +855,7 @@ pub fn write_screen(
             Arm::K31Program => "program",
             Arm::K31Counts => "counts",
             Arm::K31Aa => "aa",
+            Arm::K15K31Union => "k15",
             Arm::Program | Arm::Unitigs => bail!("{} joins no block", settings.arm.name()),
         },
         screened_features,
@@ -1592,5 +1612,52 @@ mod tests {
             });
             assert_eq!(concept_rows("syn__drug"), None);
         }
+    }
+
+    #[test]
+    fn k15_k31_union_arm_joins_deduplicates_deterministically_and_ignores_labels() {
+        assert_eq!(Arm::K15K31Union.name(), "k15-k31");
+        assert!(Arm::K15K31Union.joined());
+        assert!(Arm::K15K31Union.uses_union_cmh());
+        assert_eq!(Arm::K15K31Union.build_kind(), Some(Kind::K15));
+        assert!(!union_cmh_active());
+
+        let n = 24;
+        let mut k31 = BitMatrix::with_cols(n);
+        let shared = Bits::from_indices(n, [0, 1, 2, 3, 4, 5]);
+        let k31_only = Bits::from_indices(n, [6, 7, 8, 9, 10, 11]);
+        k31.push_row(shared.words());
+        k31.push_row(k31_only.words());
+
+        let mut k15 = BitMatrix::with_cols(n);
+        let k15_only = Bits::from_indices(n, [0, 2, 4, 6, 8, 10]);
+        k15.push_row(k15_only.words());
+        k15.push_row(shared.words());
+
+        let ds_clean = Dataset {
+            x: k31.clone(),
+            y: Bits::from_indices(n, [0, 1, 2, 6, 7, 8]),
+            columns: (0..n).collect(),
+            feature_offsets: vec![0; 3],
+            feature_patterns: Vec::new(),
+        };
+        let ds_flipped = Dataset {
+            x: k31,
+            y: Bits::from_indices(n, (0..n).filter(|i| ![0, 1, 2, 6, 7, 8].contains(i))),
+            columns: (0..n).collect(),
+            feature_offsets: vec![0; 3],
+            feature_patterns: Vec::new(),
+        };
+
+        let (union_a, dedup_a) = matrix_arm(Arm::K15K31Union.joined(), &ds_clean, &k15);
+        let (union_b, dedup_b) = matrix_arm(Arm::K15K31Union.joined(), &ds_flipped, &k15);
+        // 2 K15 rows + 1 unique K31 row = 3 rows, with 1 shared K31 row collapsed into K15 block.
+        assert_eq!(dedup_a, 1);
+        assert_eq!(union_a.rows, 3);
+        assert_eq!(dedup_a, dedup_b);
+        assert_eq!(rows_of(&union_a), rows_of(&union_b));
+        assert_eq!(union_a.row(0), k15_only.words());
+        assert_eq!(union_a.row(1), shared.words());
+        assert_eq!(union_a.row(2), k31_only.words());
     }
 }

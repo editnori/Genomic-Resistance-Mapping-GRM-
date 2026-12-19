@@ -74,6 +74,8 @@ A report is flagged for an arm by any of three conditions, each read on the stor
 
 **Logistic arm.** R43, ruled on 26 Nov 2026 before any reading, reads the logistic arm as descriptive only. Its three counts, medians and intervals are written as before, and its outcome and reading say "descriptive only" in each count, whatever its figures. R37's condition, its column, the logistic arm's third count and the `flags:` line stay as counts, and decide nothing. The weighted mean is the one arm the rule can keep. It has no intercept and no weight under 0.
 
+**First step (R47).** R47, ruled on 17 Dec 2026 before any outcome score was read, decouples gates 5 and 6 halting only for the descriptive-only logistic arm when one or more folds of a report end in `no_finite_first_step`. Those logistic folds remain unscored with no fallback scores invented, gate 5 still names the report by species and antibiotic, and the report is marked `unscored_no_finite_first_step` for the logistic arm alone and excluded from the logistic arm's descriptive pooled, rule and transition aggregates, while `reading.json`, `gates.txt`, `rule.tsv` and `pooled.tsv` record exact `scored_reports` and `unscored_no_finite_first_step_reports` counts. The weighted mean's math, denominators, and gates 5 and 6 protection stay unchanged: any `no_finite_first_step`, non-finite score, or unscored genome on the weighted mean, and any non-finite score or unexpected unscored genome on the logistic arm not caused by `no_finite_first_step`, still hard-stop the read.
+
 **Cost.** With the five learners' scores correlated at 0.8, and again at 0.95, R37's condition flagged 200 of 200 honest made-up reports, where no learner carries a fold's share. The logistic arm was then kept in 0 of 8 made-up readings whose true gain was near 0.05. With R30's condition alone, it was kept in 8 of 8.
 
 **Break.** On the reviewer's made-up reports, a learner with real signal, whose score also falls as its training share rises, got the logistic arm kept through the fold's share alone, and R37's condition flagged 0 of its 20 reports. The same learners at each report's own share were not kept. With that learner, the weighted mean was not kept: its median gain in balanced accuracy was -0.0096 over 20 reports, on the reviewer's made-up reports.
@@ -155,8 +157,8 @@ Every key named `id` is dropped as a report is parsed. Gate 8 holds the reports'
 | 2. cross-fitting | a fit is handed more or fewer genomes than its fold's training list, the list holds a held-out genome, or the two do not add up to the report |
 | 3. incumbent | the incumbent's counts, worked again, differ from `reference/learner-overlap/second-pass/vote.tsv` |
 | 4. convex bound | the weighted mean calls a genome none of the five calls or misses one all five call, or a fold's weights are negative or do not sum to 1 |
-| 5. fit ends | a held-out score is not finite, or a logistic fold's first Newton step has no finite solution; it counts fold ends, marks, and columns set aside or shared |
-| 6. cutoff | a form leaves a genome without a call |
+| 5. fit ends | a held-out score is not finite, or a weighted mean fold has no finite first step (under R47, a descriptive-only logistic fold with `no_finite_first_step` is audited and marks that report unscored for the logistic arm alone); it counts fold ends, marks, and columns set aside or shared |
+| 6. cutoff | a form leaves a genome without a call (other than a descriptive-only logistic fold ended in `no_finite_first_step` under R47) |
 | 7. rows | the record holds a row per genome, or an arm's counts do not follow from the incumbent's and the transitions |
 | 8. ids | a written file holds a genome id, a token of an id's shape, or an `id` or `samples` key, or a decimal cell is 10 or more in size |
 
@@ -172,7 +174,7 @@ Before gate 1, a report with one fold or a genome with no fold number stops the 
 
 **Arms.** Write stops on a reading that names any arm but the weighted mean as one the rule can keep, or that lacks R46's flag or names other flags. Write and print stop, with a line `stop rule:`, on a rule row that gives the logistic arm an outcome or a reading other than descriptive only. No option and no environment setting changes the arms the rule can keep.
 
-**Tests.** `tests/mechanism/test_combiner.py` holds 115 SYNTHETIC tests of the script. `tests/mechanism/test_combiner_faults.py` runs `scripts/mechanism/combiner_faults.py`, which plants each fault below in the script in turn and runs the test named beside it. `tests/mechanism/test_combiner_page.py` holds 19 tests of this page against the script.
+**Tests.** `tests/mechanism/test_combiner.py` holds 121 SYNTHETIC tests of the script. `tests/mechanism/test_combiner_faults.py` runs `scripts/mechanism/combiner_faults.py`, which plants each fault below in the script in turn and runs the test named beside it. `tests/mechanism/test_combiner_page.py` holds 20 tests of this page against the script.
 
 | Fault planted | Test that fails with it |
 |---|---|
@@ -299,5 +301,13 @@ Before gate 1, a report with one fold or a genome with no fold number stops the 
 | C121. A rule row checked on its reading alone | `Descriptive.test_print_stops_on_one_field_of_a_logistic_rule_row_changed` |
 | C122. A rule row checked in the count over all alone | `Descriptive.test_write_stops_on_one_field_of_a_logistic_rule_row_changed` |
 | C123. Print checking the rule rows of the count over all alone | `Descriptive.test_print_stops_on_one_field_of_a_logistic_rule_row_changed` |
+| C124. A report with a logistic first Newton step with no finite solution kept in the logistic pooled counts | `R47.test_logistic_no_finite_first_step_completes_and_excludes_only_logistic` |
+| C125. A report with a logistic first Newton step with no finite solution also dropped from the weighted mean | `R47.test_logistic_no_finite_first_step_completes_and_excludes_only_logistic` |
+| C126. A weighted fold with no finite first step let past gate 5 | `R47.test_weighted_no_finite_first_step_still_hard_stops_gates_5_and_6` |
+| C127. Gate 6 blind to an unexpected unscored genome in a converged logistic fold of a report with another fold at no finite first step | `R47.test_logistic_non_finite_or_unexpected_unscored_still_hard_stops` |
+| C128. Write blind to a reading missing R47's report counts or unscored flag | `R47.test_write_rejects_tampered_r47_fields_or_invented_fallback_scores` |
+| C129. Write not working the R47 unscored flag out again from the logistic fold records | `R47.test_write_rejects_tampered_r47_fields_or_invented_fallback_scores` |
+| C130. Gate 7 letting invented logistic fallback counts through on an unscored_no_finite_first_step report | `R47.test_write_rejects_tampered_r47_fields_or_invented_fallback_scores` |
+| C131. A single logistic fold with no finite first step not marking the report unscored | `R47.test_single_logistic_no_finite_first_step_fold_marks_whole_report_unscored` |
 
-123 of 123 faults failed their test. Each test passes as the script stands and fails with its fault planted.
+131 of 131 faults failed their test. Each test passes as the script stands and fails with its fault planted.

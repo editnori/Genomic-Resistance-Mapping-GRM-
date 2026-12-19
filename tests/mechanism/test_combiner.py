@@ -1100,17 +1100,19 @@ class Flags(Case):
 
     def test_gate_5_names_each_report_with_no_finite_first_step(self):
         # two AFFINE reports, whose first Newton steps have no finite solution, and a SEPARABLE one, whose later
-        # steps have none: gate 5 stops and names the two AFFINE reports by species and antibiotic, with no figure
+        # steps have none: under R47 gate 5 passes for descriptive-only logistic no_finite_first_step while still
+        # naming the two AFFINE reports by species and antibiotic, with no figure, and leaving them unscored for
+        # logistic only
         reports = kept_set() + [designed(SPECIES[6], "drug d", AFFINE, tag=7),
                                 designed(SPECIES[0], "drug d", AFFINE, tag=8),
                                 designed(SPECIES[5], "drug c", SEPARABLE, tag=9)]
         _, (rc, out) = self.read(reports)
-        self.assertEqual(rc, 1, out)
-        self.assertTrue(gate_line(out, 5).endswith(": STOP"), out)
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(gate_line(out, 5).endswith(": pass"), out)
         self.assertEqual([x for x in out.split("\n") if x.startswith("  gate 5 ")],
                          [f"  gate 5 no finite first step: {SPECIES[0]} with drug d",
                           f"  gate 5 no finite first step: {SPECIES[6]} with drug d"])
-        self.assertFalse(os.path.exists(self.reading))
+        self.assertTrue(os.path.exists(self.reading))
 
     def test_read_and_write_print_the_readings_sha256(self):
         d, out = self.read_write()
@@ -1213,20 +1215,21 @@ class Flags(Case):
                          [r for r in cb.rule_rows(rows) if r["arm"] == "weighted"])
 
     def test_gate_5_names_a_report_with_exactly_1_fold_with_no_finite_first_step(self):
-        # R43 finding 5: AFFINE, but in fold 0 the group at (Q, Q, Q, T3, Q) is scored (Q, Q, Q, Q, Q), so gbt is not
-        # 1 - rf there. Fold 0's fit, on the other four folds, has no finite first step; every other fold's fit sees
-        # fold 0's genomes and converges. Gate 5 stops and names the report by species and antibiotic
+        # R43 finding 5 + R47: AFFINE, but in fold 0 the group at (Q, Q, Q, T3, Q) is scored (Q, Q, Q, Q, Q), so gbt is
+        # not 1 - rf there. Fold 0's fit, on the other four folds, has no finite first step; every other fold's fit
+        # sees fold 0's genomes and converges. Under R47 gate 5 still names the report by species and antibiotic and
+        # marks it unscored for the descriptive-only logistic arm without stopping weighted_mean
         S, y, folds = as_arrays(AFFINE)
         S = [(Q, Q, Q, Q, Q) if g == 0 and s == (Q, Q, Q, T3, Q) else s for s, g in zip(S, folds)]
         _, recs = cb.crossfit("logistic", S, y, folds)
         self.assertEqual([r["end"] for r in recs], [cb.NO_FIRST_STEP] + ["converged"] * 4)
         _, (rc, out) = self.read(kept_set() + [from_arrays(SPECIES[6], "drug d", S, y, folds, tag=7)])
-        self.assertEqual(rc, 1, out)
+        self.assertEqual(rc, 0, out)
         self.assertIn(", 1 whose first Newton step has no finite solution,", gate_line(out, 5))
-        self.assertTrue(gate_line(out, 5).endswith(": STOP"), out)
+        self.assertTrue(gate_line(out, 5).endswith(": pass"), out)
         self.assertEqual([x for x in out.split("\n") if x.startswith("  gate 5 ")],
                          [f"  gate 5 no finite first step: {SPECIES[6]} with drug d"])
-        self.assertFalse(os.path.exists(self.reading))
+        self.assertTrue(os.path.exists(self.reading))
 
     def test_write_stops_on_a_sign_flag_given_as_text(self):
         # R43 finding 6: a report's sign flag given as the text "no" or "yes" in place of false or true
@@ -1967,17 +1970,26 @@ class Gates(Case):
                          [("all", "6"), ("without_marked", "0"), ("without_flagged", "6")] * 2)
 
     def test_gate_5_stops_on_a_first_step_with_no_finite_solution(self):
-        # AFFINE's five logistic folds have no finite first step: gate 5 counts them and stops, and the genomes of
-        # those folds have no call, so gate 6 stops too
+        # Under R47, AFFINE's five descriptive-only logistic folds with no finite first step are counted and named by
+        # gate 5 and leave that report unscored for logistic only (passing gates 5 and 6), while any weighted_mean
+        # fold with no finite first step STILL hard-stops gates 5 and 6 atomically and writes no reading
         reports = kept_set() + [designed(SPECIES[6], "drug d", AFFINE, tag=7)]
         _, (rc, out) = self.read(reports)
-        self.assertEqual(rc, 1, out)
+        self.assertEqual(rc, 0, out)
         self.assertEqual(gate_line(out, 5), "gate 5 fit ends: 35 weighted fits, 35 converged, 0 at the cap; 35 logistic "
                                             "fits, 30 converged, 0 at the cap, 0 at a later step with no finite "
                                             "solution, 5 whose first Newton step has no finite solution, 0 with a "
                                             "score column set aside or shared; 0 reports marked for the weighted arm, "
-                                            "1 for the logistic arm; 0 held-out scores not finite: STOP")
-        self.assertTrue(gate_line(out, 6).endswith("1 form and report pairs with a genome given no call: STOP"), out)
+                                            "1 for the logistic arm; 0 held-out scores not finite: pass")
+        self.assertTrue(gate_line(out, 6).endswith("0 form and report pairs with a genome given no call: pass"), out)
+        self.assertTrue(os.path.exists(self.reading))
+        self.tearDown()
+        self.setUp()
+        with mock.patch.object(cb, "fit_weighted", lambda groups: ([0.2] * 5, 0, cb.NO_FIRST_STEP)):
+            _, (rc, out) = self.read()
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(gate_line(out, 5).endswith(": STOP"), out)
+        self.assertTrue(gate_line(out, 6).endswith(": STOP"), out)
         self.assertFalse(os.path.exists(self.reading))
 
     def test_the_reviewers_two_reports_pass_gate_5(self):
@@ -2133,11 +2145,226 @@ class Ids(Case):
                                        "mean_miss_by_1to4", "mean_miss_by_all5", "mean", "weighted", "logistic",
                                        "weighted_folds", "logistic_folds", "weighted_transitions",
                                        "logistic_transitions", "weighted_marked", "logistic_marked",
+                                       "logistic_unscored_no_finite_first_step",
                                        "one_score_fold", "coefficient_under_0", "training_share_fold"}, set())
             self.assertIsInstance(r["training_share_fold"], bool)
+            self.assertIsInstance(r["logistic_unscored_no_finite_first_step"], bool)
         self.assertEqual((reading["share_genomes"], reading["flags"]),
                          (2, {"weighted": ["one_score_fold", "training_share_fold"],
                               "logistic": ["one_score_fold", "coefficient_under_0", "training_share_fold"]}))
+        self.assertEqual(reading["report_counts"],
+                         {"weighted": {"scored_reports": 6, "unscored_no_finite_first_step_reports": 0},
+                          "logistic": {"scored_reports": 6, "unscored_no_finite_first_step_reports": 0}})
+
+
+class R47(Case):
+    """R47: decouple gate 5 and gate 6 halting only for descriptive-only logistic folds ending in
+    no_finite_first_step; preserve bit-for-bit weighted_mean math and fail-closed protection."""
+
+    def one_fold_affine_report(self):
+        S, y, folds = as_arrays(AFFINE)
+        S = [(Q, Q, Q, Q, Q) if g == 0 and s == (Q, Q, Q, T3, Q) else s for s, g in zip(S, folds)]
+        return from_arrays(SPECIES[6], "drug d", S, y, folds, tag=7)
+
+    def test_logistic_no_finite_first_step_completes_and_excludes_only_logistic(self):
+        reports = kept_set() + [designed(SPECIES[6], "drug d", AFFINE, tag=7)]
+        d, out = self.read_write(reports)
+        rc, printed = run(cb, "print", self.record)
+        self.assertEqual(rc, 0, printed)
+        with open(os.path.join(self.reading, cb.READING), encoding="utf-8") as f:
+            reading = json.load(f)
+        self.assertEqual(reading["report_counts"],
+                         {"weighted": {"scored_reports": 7, "unscored_no_finite_first_step_reports": 0},
+                          "logistic": {"scored_reports": 6, "unscored_no_finite_first_step_reports": 1}})
+        aff = by_species(reading)[SPECIES[6]]
+        self.assertTrue(aff["logistic_unscored_no_finite_first_step"])
+        self.assertTrue(aff["logistic_marked"])
+        self.assertFalse(aff["weighted_marked"])
+        self.assertEqual(aff["weighted"]["called"], 120)
+        self.assertEqual(aff["logistic"], {"tp": 0, "fn": 0, "fp": 0, "tn": 0, "called": 0, "log_loss": None})
+        self.assertEqual(aff["logistic_transitions"], {t: 0 for t in cb.TRANSITIONS})
+        rows = self.rows()
+        aff_row = rows[(SPECIES[6], "drug d")]
+        self.assertEqual([aff_row[k] for k in ("logistic_folds_no_finite_first_step",
+                                               "logistic_unscored_no_finite_first_step", "logistic_marked",
+                                               "logistic_called", "logistic_log_loss", "weighted_called")],
+                         ["5", "yes", "yes", "0", "", "120"])
+        rules = {(r["arm"], r["count"]): r for r in lo.read_tsv(os.path.join(self.record, "rule.tsv"))}
+        self.assertEqual({k: (r["datasets"], r["scored_reports"], r["unscored_no_finite_first_step_reports"],
+                              r["species"], r["outcome"], r["reading"]) for k, r in rules.items()},
+                         {("weighted", "all"): ("7", "7", "0", "7", "kept", "kept"),
+                          ("weighted", "without_marked"): ("7", "7", "0", "7", "kept", "decides nothing"),
+                          ("weighted", "without_flagged"): ("7", "7", "0", "7", "kept", "kept"),
+                          ("logistic", "all"): ("6", "6", "1", "6", "descriptive only", "descriptive only"),
+                          ("logistic", "without_marked"): ("6", "6", "0", "6", "descriptive only", "descriptive only"),
+                          ("logistic", "without_flagged"): ("6", "6", "1", "6", "descriptive only", "descriptive only")})
+        pooled = {(p["scope"], p["species"], p["arm"], p["measure"]): p
+                  for p in lo.read_tsv(os.path.join(self.record, "pooled.tsv"))}
+        self.assertEqual((pooled["all", "", "weighted", "balanced_accuracy"]["datasets"],
+                          pooled["all", "", "weighted", "balanced_accuracy"]["scored_reports"],
+                          pooled["all", "", "weighted", "balanced_accuracy"]["unscored_no_finite_first_step_reports"]),
+                         ("7", "7", "0"))
+        self.assertEqual((pooled["all", "", "logistic", "balanced_accuracy"]["datasets"],
+                          pooled["all", "", "logistic", "balanced_accuracy"]["scored_reports"],
+                          pooled["all", "", "logistic", "balanced_accuracy"]["unscored_no_finite_first_step_reports"]),
+                         ("6", "6", "1"))
+        sp_log = pooled["species", SPECIES[6], "logistic", "balanced_accuracy"]
+        self.assertEqual((sp_log["datasets"], sp_log["scored_reports"],
+                          sp_log["unscored_no_finite_first_step_reports"], sp_log["median"], sp_log["better"],
+                          sp_log["worse"], sp_log["same"]), ("0", "0", "1", "", "0", "0", "0"))
+        sp_w = pooled["species", SPECIES[6], "weighted", "balanced_accuracy"]
+        self.assertEqual((sp_w["datasets"], sp_w["scored_reports"], sp_w["unscored_no_finite_first_step_reports"]),
+                         ("1", "1", "0"))
+        self.assertTrue(sp_w["median"])
+        trans = {(t["scope"], t["arm"]): t for t in lo.read_tsv(os.path.join(self.record, "transitions.tsv"))}
+        self.assertEqual((trans["all", "weighted"]["datasets"], trans["all", "logistic"]["datasets"]), ("7", "6"))
+        with open(os.path.join(self.record, "gates.txt"), encoding="utf-8") as f:
+            gates_text = f.read()
+        self.assertIn(f"  gate 5 no finite first step: {SPECIES[6]} with drug d\n", gates_text)
+        self.assertIn("r47 audit: weighted scored_reports=7 unscored_no_finite_first_step_reports=0; "
+                      "logistic scored_reports=6 unscored_no_finite_first_step_reports=1\n", gates_text)
+        self.assertIn("| weighted | 7 | 0 |", printed)
+        self.assertIn("| logistic | 6 | 1 |", printed)
+
+    def test_single_logistic_no_finite_first_step_fold_marks_whole_report_unscored(self):
+        reports = kept_set() + [self.one_fold_affine_report()]
+        self.read_write(reports)
+        rc, printed = run(cb, "print", self.record)
+        self.assertEqual(rc, 0, printed)
+        r = self.rows()[(SPECIES[6], "drug d")]
+        self.assertEqual([r[k] for k in ("logistic_folds_no_finite_first_step", "logistic_folds_converged",
+                                         "logistic_unscored_no_finite_first_step", "logistic_called",
+                                         "logistic_log_loss", "weighted_called")],
+                         ["1", "4", "yes", "0", "", "120"])
+        rules = {(x["arm"], x["count"]): (x["scored_reports"], x["unscored_no_finite_first_step_reports"])
+                 for x in lo.read_tsv(os.path.join(self.record, "rule.tsv"))}
+        self.assertEqual(rules["weighted", "all"], ("7", "0"))
+        self.assertEqual(rules["logistic", "all"], ("6", "1"))
+
+    def test_weighted_no_finite_first_step_still_hard_stops_gates_5_and_6(self):
+        orig = cb.fit_weighted
+        calls = []
+
+        def first_fails(groups):
+            calls.append(1)
+            return ([0.2] * 5, 0, cb.NO_FIRST_STEP) if len(calls) == 1 else orig(groups)
+
+        with mock.patch.object(cb, "fit_weighted", first_fails):
+            _, (rc, out) = self.read()
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(gate_line(out, 5).endswith(": STOP"), out)
+        self.assertTrue(gate_line(out, 6).endswith(": STOP"), out)
+        self.assertFalse(os.path.exists(self.reading))
+
+    def test_logistic_non_finite_or_unexpected_unscored_still_hard_stops(self):
+        # A: non-finite score on a converged fold of a report that also has a no_finite_first_step fold -> gate 5 STOP
+        reports = kept_set() + [self.one_fold_affine_report()]
+        with mock.patch.object(cb, "logistic_score", lambda beta, s: math.nan):
+            _, (rc, out) = self.read(reports)
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(gate_line(out, 5).endswith(": STOP"), out)
+        self.assertFalse(os.path.exists(self.reading))
+        self.tearDown()
+        self.setUp()
+        # B: unexpected None in a converged fold of a report that has 1 no_finite_first_step fold -> gate 6 STOP
+        orig = cb.crossfit
+
+        def holed_converged(arm, S, y, folds):
+            probs, recs = orig(arm, S, y, folds)
+            if arm == "logistic" and any(r["end"] == cb.NO_FIRST_STEP for r in recs):
+                skip = {r["fold"] for r in recs if r["end"] == cb.NO_FIRST_STEP}
+                idx = next(i for i, g in enumerate(folds) if g not in skip)
+                probs = list(probs)
+                probs[idx] = None
+            return probs, recs
+
+        with mock.patch.object(cb, "crossfit", holed_converged):
+            _, (rc, out) = self.read(reports)
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(gate_line(out, 6).endswith(": STOP"), out)
+        self.assertFalse(os.path.exists(self.reading))
+        self.tearDown()
+        self.setUp()
+        # C: unexpected None on a normal logistic report with 0 no_finite_first_step folds -> gate 6 STOP
+        def holed_logistic(arm, S, y, folds):
+            probs, recs = orig(arm, S, y, folds)
+            if arm == "logistic":
+                probs = [None] + list(probs[1:])
+            return probs, recs
+
+        with mock.patch.object(cb, "crossfit", holed_logistic):
+            _, (rc, out) = self.read()
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(gate_line(out, 6).endswith(": STOP"), out)
+        self.assertFalse(os.path.exists(self.reading))
+
+    def test_write_rejects_tampered_r47_fields_or_invented_fallback_scores(self):
+        reports = kept_set() + [designed(SPECIES[6], "drug d", AFFINE, tag=7)]
+        # 1. Missing or inconsistent report_counts -> other rules
+        for change in (lambda r: r.pop("report_counts"),
+                       lambda r: r["report_counts"]["logistic"].update(scored_reports=7,
+                                                                       unscored_no_finite_first_step_reports=0),
+                       lambda r: by_species(r)[SPECIES[6]].pop("logistic_unscored_no_finite_first_step")):
+            d, (rc, out) = self.read(reports)
+            self.assertEqual(rc, 0, out)
+            self.tamper(change)
+            rc, out = self.write_safely(d)
+            self.assertEqual((rc, out), (1, "the reading was made under other rules\n"))
+            self.assertFalse(os.path.exists(self.record))
+            self.tearDown()
+            self.setUp()
+        # 2. Clearing logistic_unscored_no_finite_first_step (and report_counts) while folds have NO_FIRST_STEP -> stop flags
+        d, (rc, out) = self.read(reports)
+        self.assertEqual(rc, 0, out)
+
+        def clear_unscored(reading):
+            by_species(reading)[SPECIES[6]]["logistic_unscored_no_finite_first_step"] = False
+            reading["report_counts"]["logistic"].update(scored_reports=7, unscored_no_finite_first_step_reports=0)
+
+        self.tamper(clear_unscored)
+        rc, out = self.write_safely(d)
+        self.assertEqual((rc, out), (1, f"stop flags: {SPECIES[6]} with drug d: its unscored_no_finite_first_step "
+                                        "flag differs from its logistic fold records: STOP\n"))
+        self.assertFalse(os.path.exists(self.record))
+        self.tearDown()
+        self.setUp()
+        # 3. Inventing fallback logistic counts on an unscored_no_finite_first_step report -> gate 7 STOP
+        for tweak in (lambda d0: d0["logistic"].update(tp=1, called=1),
+                      lambda d0: d0["logistic"].update(log_loss=0.5)):
+            d, (rc, out) = self.read(reports)
+            self.assertEqual(rc, 0, out)
+            self.tamper(lambda reading, tweak=tweak: tweak(by_species(reading)[SPECIES[6]]))
+            rc, out = self.write_safely(d)
+            self.assertEqual(rc, 1, out)
+            self.assertTrue(out.startswith("gate 7 rows:") and ": STOP" in out, out)
+            self.assertFalse(os.path.exists(self.record))
+            self.tearDown()
+            self.setUp()
+
+    def test_weighted_counts_and_metrics_bit_identical_with_or_without_logistic_unscored(self):
+        reports = kept_set() + [designed(SPECIES[6], "drug d", AFFINE, tag=7)]
+        self.read_write(reports)
+        w_ds_1 = [{k: v for k, v in r.items() if k.startswith(("species", "antibiotic", "weighted_", "mean_"))}
+                  for r in lo.read_tsv(os.path.join(self.record, "datasets.tsv"))]
+        w_pool_1 = [p for p in lo.read_tsv(os.path.join(self.record, "pooled.tsv")) if p["arm"] == "weighted"]
+        w_rule_1 = [r for r in lo.read_tsv(os.path.join(self.record, "rule.tsv")) if r["arm"] == "weighted"]
+        self.tearDown()
+        self.setUp()
+        orig = cb.fit_logistic
+
+        def forced_converged(groups):
+            beta, steps, end = orig(groups)
+            return ([0.0] * 6, 1, "converged") if end == cb.NO_FIRST_STEP else (beta, steps, end)
+
+        with mock.patch.object(cb, "fit_logistic", forced_converged):
+            self.read_write(reports)
+        w_ds_2 = [{k: v for k, v in r.items() if k.startswith(("species", "antibiotic", "weighted_", "mean_"))}
+                  for r in lo.read_tsv(os.path.join(self.record, "datasets.tsv"))]
+        w_pool_2 = [p for p in lo.read_tsv(os.path.join(self.record, "pooled.tsv")) if p["arm"] == "weighted"]
+        w_rule_2 = [r for r in lo.read_tsv(os.path.join(self.record, "rule.tsv")) if r["arm"] == "weighted"]
+        self.assertEqual(w_ds_1, w_ds_2)
+        self.assertEqual(w_pool_1, w_pool_2)
+        self.assertEqual(w_rule_1, w_rule_2)
 
 
 if __name__ == "__main__":

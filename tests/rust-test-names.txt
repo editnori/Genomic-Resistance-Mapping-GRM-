@@ -261,6 +261,7 @@ src/lib.rs catalog::tests::catalog_requires_a_nonblank_version
 src/lib.rs catalog::tests::catalog_requires_a_version_file
 src/lib.rs catalog::tests::catalog_requires_each_column
 src/lib.rs catalog::tests::catalog_requires_usable_genes_after_joining
+src/lib.rs catalog::tests::catalog_v2_opt_in_catches_all_seven_verified_wave8e_gaps_and_preserves_rev14_default
 src/lib.rs catalog::tests::detects_a_gene_by_containment
 src/lib.rs catalog::tests::groups_split_families_by_named_subfamily
 src/lib.rs catalog::tests::near_identical_alleles_resolve_to_the_better_match
@@ -352,10 +353,12 @@ src/lib.rs dedup::tests::nearest_ref_tie_breaking_uses_compare_genome_ids_order
 src/lib.rs dedup::tests::normalization_edge_cases_kill_surviving_faults_n02_n03_n08_n09_n11_n14_n15
 src/lib.rs dedup::tests::path_containment_refuses_all_five_routes_and_symlink_escapes
 src/lib.rs dedup::tests::placeholder_forms_are_rejected_before_splitting_and_across_all_fields
+src/lib.rs dedup::tests::recommended_thresholds_file_parses_and_fails_closed_on_sketch_size_mismatch
 src/lib.rs dedup::tests::screen_enforces_ref_sequence_gate_multi_ref_k_parity_within_batch_min_and_thread_determinism
 src/lib.rs dedup::tests::sha256_k31_prevents_false_exact_kset_match_on_fnv64_collision
 src/lib.rs dedup::tests::sketch_error_band_routes_boundary_pairs_to_unresolved_and_preserves_zero_cutoff
 src/lib.rs dedup::tests::sketch_index_matches_brute_force_and_pins_boundary_conditions
+src/lib.rs dedup::tests::stage2_exact_tie_break_resolves_wilson_band_with_zero_duplicate_leakage
 src/lib.rs dedup::tests::strain_only_match_goes_to_unresolved_and_requires_two_word_species
 src/lib.rs dedup::tests::summary_coverage_counts_fnv64_only_and_sha256_only_queries
 src/lib.rs dedup::tests::synonym_map_counts_refused_rows_and_infers_prj_only_two_column_study
@@ -394,6 +397,7 @@ src/lib.rs input_arms::tests::a_table_gives_the_named_column_of_the_admitted_row
 src/lib.rs input_arms::tests::a_unitig_arm_sums_its_cohorts_pairs_and_refuses_a_build_of_other_genomes
 src/lib.rs input_arms::tests::an_arm_matrix_does_not_change_with_the_labels
 src/lib.rs input_arms::tests::apply_records_concept_rows_for_program_arms
+src/lib.rs input_arms::tests::k15_k31_union_arm_joins_deduplicates_deterministically_and_ignores_labels
 src/lib.rs input_arms::tests::no_outer_test_genome_changes_a_fits_candidates
 src/lib.rs input_arms::tests::no_outer_test_genome_changes_a_matrix_arms_candidates
 src/lib.rs input_arms::tests::the_arm_dataset_keeps_labels_and_columns_and_counts_its_rows
@@ -406,6 +410,7 @@ src/lib.rs input_build::tests::a_protein_is_held_to_the_contig_prodigal_numbered
 src/lib.rs input_build::tests::a_protein_must_be_the_table_11_translation_at_its_coordinates
 src/lib.rs input_build::tests::a_unitig_is_held_only_when_every_kmer_of_it_is
 src/lib.rs input_build::tests::grm_and_an_outside_fasta_of_the_same_unitigs_are_equal_as_sets
+src/lib.rs input_build::tests::k15_build_extracts_exact_canonical_15mers_and_builds_label_free_matrix
 src/lib.rs input_build::tests::no_amino_acid_10mer_spans_a_stop_or_an_ambiguous_residue
 src/lib.rs input_build::tests::the_count_arm_keeps_the_31mers_seen_twice_as_a_recount_from_strings_does
 src/lib.rs input_build::tests::the_graph_holds_single_genome_kmers_and_breaks_at_their_branch
@@ -732,7 +737,9 @@ src/lib.rs learn::gbt::tests::aft_interval_base_on_a_one_sided_fold_is_the_media
 src/lib.rs learn::gbt::tests::aft_interval_fits_mixed_censored_and_off_grid_targets
 src/lib.rs learn::gbt::tests::aft_interval_gradient_and_hessian_match_finite_differences
 src/lib.rs learn::gbt::tests::aft_interval_stays_finite_and_bounded_on_all_one_sided_and_open_folds
+src/lib.rs learn::gbt::tests::auglag_censored_grad_hess_matches_central_finite_differences_and_reduces_to_censored
 src/lib.rs learn::gbt::tests::censored_regression_respects_bounds
+src/lib.rs learn::gbt::tests::dual_head_guarded_plate_bounds_guarantee_zero_clinical_disagreement_and_zero_leakage
 src/lib.rs learn::gbt::tests::early_stopping_can_keep_the_unboosted_baseline
 src/lib.rs learn::gbt::tests::equal_counts_on_other_samples_follow_the_rounded_gain_under_both_rules
 src/lib.rs learn::gbt::tests::fit_and_fit_with_init_margin_handle_empty_features_cleanly
@@ -839,6 +846,7 @@ src/lib.rs learn::micplan::tests::tobit_arms_block_test_leakage_bit_for_bit
 src/lib.rs learn::micplan::tests::tobit_arms_mark_degenerate_and_non_converged_fits_unavailable_and_report_boundary
 src/lib.rs learn::micplan::tests::tobit_tobit_amr_and_tobit_re_integrate_with_micplan_and_report_portability
 src/lib.rs learn::micplan::tests::two_one_class_study_groups_stay_whole_at_every_size
+src/lib.rs learn::micplan::tests::wave9a_dual_head_plate_clamped_and_auglag_zero_disagreement_and_outer_poisoning_parity
 src/lib.rs learn::micplan::tests::with_eight_or_more_groups_val_is_the_nearest_fold_not_one_group
 src/lib.rs learn::null_refit::tests::a_fold_of_the_tie_rule_experiment_is_refused
 src/lib.rs learn::null_refit::tests::a_null_lasso_fold_records_every_points_refit_and_both_arms
@@ -879,6 +887,7 @@ src/lib.rs learn::screen_arm::tests::the_statistic_matches_the_plain_python_impl
 src/lib.rs learn::screen_arm::tests::the_statistic_sums_its_strata_in_ascending_lineage_order_to_the_bit
 src/lib.rs learn::screen_arm::tests::the_strata_do_not_change_with_the_labels
 src/lib.rs learn::screen_arm::tests::ties_break_by_the_lower_row_and_the_budget_fills_with_zeros
+src/lib.rs learn::screen_arm::tests::union_cmh_screen_is_deterministic_and_zero_leakage_under_outer_label_poisoning
 src/lib.rs learn::screen_arm::tests::with_one_stratum_the_statistic_is_the_chi_square_times_n_less_one_over_n
 src/lib.rs learn::selective::tests::blind_confidence_uniform_spread_and_matched_coverage_hand_computed_sets
 src/lib.rs learn::selective::tests::calibrate_fold_joint_declines_spanning_ties_for_every_weight
@@ -899,6 +908,7 @@ src/lib.rs learn::selective::tests::sketch_inputs_sha256_tracks_sources_missing_
 src/lib.rs learn::selective::tests::sketches_bin_round_trips_and_loads_with_cache_fallback
 src/lib.rs learn::selective::tests::study_inner_partition_records_step_down_and_lineage_fallback
 src/lib.rs learn::selective::tests::unreadable_sketches_bin_directory_keeps_distances_and_policies_unavailable
+src/lib.rs learn::selective::tests::wave8d_platt_prior_odds_asymmetric_cost_and_lswc_invariants_and_zero_leakage
 src/lib.rs learn::settings::tests::a_failed_partition_is_recorded_per_learner
 src/lib.rs learn::settings::tests::a_sampled_setting_is_fitted_as_given
 src/lib.rs learn::settings::tests::a_settings_file_outside_its_spaces_is_refused
