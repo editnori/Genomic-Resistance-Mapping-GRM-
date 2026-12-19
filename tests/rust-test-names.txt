@@ -748,7 +748,10 @@ src/lib.rs learn::gbt::tests::fit_and_fit_with_init_margin_handle_empty_features
 src/lib.rs learn::gbt::tests::fit_with_init_margin_recovers_orthogonal_residual_shift_and_lowers_val_nll
 src/lib.rs learn::gbt::tests::fit_with_init_margin_skips_zero_split_constant_trees_and_preserves_init_margin
 src/lib.rs learn::gbt::tests::fit_with_init_margin_with_no_improving_tree_preserves_init_margin_bit_for_bit
+src/lib.rs learn::gbt::tests::l1_censored_grad_hess_finite_diff_bounds_and_tail_floor
 src/lib.rs learn::gbt::tests::logistic_boosting_learns_an_interaction
+src/lib.rs learn::gbt::tests::pseudo_huber_and_l1_censored_converge_deterministically_on_heavy_tailed_censored_regression
+src/lib.rs learn::gbt::tests::pseudo_huber_censored_grad_hess_finite_diff_bounds_and_tail_floor
 src/lib.rs learn::gbt::tests::pure_xor_keeps_no_tree
 src/lib.rs learn::gbt::tests::rounding_puts_the_mirrored_feature_first_unless_the_rule_is_exact
 src/lib.rs learn::gbt::tests::rounds_with_no_split_count_toward_patience
@@ -828,6 +831,7 @@ src/lib.rs learn::micplan::tests::grouped_arms_split_before_screening_and_keep_r
 src/lib.rs learn::micplan::tests::mic_to_interval_aligns_with_decides_across_censoring_modes
 src/lib.rs learn::micplan::tests::one_dilution_step_gives_its_step_and_no_threshold
 src/lib.rs learn::micplan::tests::oof_auglag_b1_study_and_lineage_grouped_sigma_prevents_insample_underdispersion_and_poisoning
+src/lib.rs learn::micplan::tests::oof_auglag_ens_b1_exact_anchored_selection_heavy_censoring_poison_invariance_and_b1_parity
 src/lib.rs learn::micplan::tests::ordered_predictions_are_steps_inside_the_training_range
 src/lib.rs learn::micplan::tests::predictions_read_no_test_genome
 src/lib.rs learn::micplan::tests::test_mics_leave_the_residual_fit_as_it_was

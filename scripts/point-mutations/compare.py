@@ -2296,6 +2296,62 @@ def inner_cv_balanced_accuracy_1se_guard(
     }
 
 
+ANCHOR_TWO_SCALING_MODES: tuple[str, str] = ("gram_trace", "column_width")
+ANCHOR_TWO_TRACE_FLOOR: float = 1e-12
+
+
+def compute_anchor2_block_scales(
+    sub_cache: Sequence[dict[str, Any]],
+    sub_n: int,
+    *,
+    scaling: str = "gram_trace",
+    trace_floor: float = ANCHOR_TWO_TRACE_FLOOR,
+) -> tuple[float, ...]:
+    """Compute fold-isolated Anchor 2 per-block penalty scales from inner training folds.
+
+    - ``"gram_trace"`` (default): true normalized Gram trace
+      ``Tr(K_g) / n = mean_i ||x_{i,g}||_2^2`` averaged across inner training
+      folds in ``sub_cache``, guarded by ``trace_floor`` (``1e-12``), and
+      scaled as ``trace_g / min_trace``.
+    - ``"column_width"``: legacy column-count scaling ``mean_width / min_width``.
+    """
+    if scaling not in ANCHOR_TWO_SCALING_MODES:
+        raise ValueError(
+            f"anchor2_scaling must be one of {ANCHOR_TWO_SCALING_MODES}, got {scaling!r}"
+        )
+    if sub_n <= 0:
+        return ()
+    n_folds = max(len(sub_cache), 1)
+    if scaling == "column_width":
+        width_sums = [0] * sub_n
+        for entry in sub_cache:
+            tr_b = entry["tr_blocks"]
+            for bi in range(sub_n):
+                width_sums[bi] += int(tr_b[bi].shape[1])
+        mean_widths = [max(w / float(n_folds), 1.0) for w in width_sums]
+        min_w = min(mean_widths)
+        return tuple(float(w / min_w) for w in mean_widths)
+
+    trace_sums = [0.0] * sub_n
+    for entry in sub_cache:
+        tr_b = entry["tr_blocks"]
+        b_grams = entry.get("block_grams")
+        for bi in range(sub_n):
+            X_g = tr_b[bi]
+            n_rows = int(X_g.shape[0])
+            if n_rows == 0 or X_g.shape[1] == 0:
+                tr_val = 0.0
+            elif b_grams is not None and b_grams[bi] is not None:
+                tr_val = float(np.trace(b_grams[bi])) / float(n_rows)
+            else:
+                tr_val = float(np.einsum("ij,ij->", X_g, X_g)) / float(n_rows)
+            trace_sums[bi] += tr_val
+    floor = float(trace_floor)
+    mean_traces = [max(ts / float(n_folds), floor) for ts in trace_sums]
+    min_trace = min(mean_traces)
+    return tuple(float(t / min_trace) for t in mean_traces)
+
+
 def evaluate_block_l2_fold(
     block_arms: Sequence[ArmSpec],
     y: np.ndarray,
@@ -2309,6 +2365,7 @@ def evaluate_block_l2_fold(
     max_sweeps: int = 3,
     guarded_from_index: int | None = None,
     guard_se_mult: float = 1.0,
+    anchor2_scaling: str = "gram_trace",
 ) -> tuple[dict[str, Any], np.ndarray, dict[str, Any]]:
     """Run strict zero-leakage inner-CV multi-block L2 tuning and outer-train refit.
 
@@ -2323,6 +2380,10 @@ def evaluate_block_l2_fold(
     `block0_kg_plus_b1`) by `> guard_se_mult * SE`. Otherwise the model falls back
     cleanly to the base block set alone with zero contamination from rejected blocks.
     """
+    if anchor2_scaling not in ANCHOR_TWO_SCALING_MODES:
+        raise ValueError(
+            f"anchor2_scaling must be one of {ANCHOR_TWO_SCALING_MODES}, got {anchor2_scaling!r}"
+        )
     n_blocks = len(block_arms)
     _need(n_blocks >= 1, "evaluate_block_l2_fold requires at least one block arm")
     _need(search in ("auto", "grid", "coordinate"), "search must be 'auto', 'grid', or 'coordinate'")
@@ -2380,14 +2441,11 @@ def evaluate_block_l2_fold(
     def _optimize_block_subset(
         sub_n: int,
         extra_anchors: Sequence[tuple[float, ...]] = (),
-    ) -> tuple[tuple[float, ...], np.ndarray, int, int, int]:
+    ) -> tuple[tuple[float, ...], np.ndarray, int, int, int, tuple[float, ...]]:
         sub_cache: list[dict[str, Any]] = []
-        sub_width_sums = [0] * sub_n
         for entry in inner_cache:
             tr_b = entry["tr_blocks"][:sub_n]
             va_b = entry["va_blocks"][:sub_n]
-            for bi in range(sub_n):
-                sub_width_sums[bi] += int(tr_b[bi].shape[1])
             ne_tr = [b for b in tr_b if b.shape[1] > 0]
             ne_va = [b for b in va_b if b.shape[1] > 0]
             n_tr_j = int(entry["y_in_tr"].shape[0])
@@ -2461,6 +2519,7 @@ def evaluate_block_l2_fold(
             return res
 
         mode = ("grid" if sub_n <= 2 else "coordinate") if search == "auto" else search
+        anchor2_scales = compute_anchor2_block_scales(sub_cache, sub_n, scaling=anchor2_scaling)
 
         if mode == "grid":
             # Cartesian product over lambda_grid^sub_n.
@@ -2479,11 +2538,9 @@ def evaluate_block_l2_fold(
             for lam in lam_grid:
                 _score_candidate((lam,) * sub_n)
 
-            # Anchor 2: dimension-scaled diagonal equalizing per-block trace prior.
-            mean_widths = [max(w / float(max(len(sub_cache), 1)), 1.0) for w in sub_width_sums]
-            min_w = min(mean_widths)
+            # Anchor 2: fold-isolated per-block Gram-trace (or legacy column-width) scaled diagonal.
             for lam in lam_grid:
-                scaled = tuple(_nearest_grid_value(lam * (w / min_w), lam_grid) for w in mean_widths)
+                scaled = tuple(_nearest_grid_value(lam * s, lam_grid) for s in anchor2_scales)
                 _score_candidate(scaled)
 
             # Anchor 3: single-block-dominant anchors (each block active while others shrunk at lam_hi).
@@ -2553,13 +2610,15 @@ def evaluate_block_l2_fold(
         else:
             _, best_lams = min(((k, lams) for lams, (k, _) in eval_memo.items()), key=lambda item: item[0])
         best_oof, _ = _predict_oof(best_lams)
-        return best_lams, best_oof, int(len(eval_memo)), n_failed_pts, all_failed_flag
+        return best_lams, best_oof, int(len(eval_memo)), n_failed_pts, all_failed_flag, anchor2_scales
 
     use_guard = (guarded_from_index is not None) and (guarded_from_index < n_blocks)
     if use_guard:
         assert guarded_from_index is not None
         base_n = int(guarded_from_index)
-        base_lams, base_oof, base_evals, base_failed_pts, base_all_failed = _optimize_block_subset(base_n)
+        base_lams, base_oof, base_evals, base_failed_pts, base_all_failed, base_scales = _optimize_block_subset(
+            base_n
+        )
         lam_hi = max(lam_grid)
         tail_len = n_blocks - base_n
         seeded_anchors: list[tuple[float, ...]] = [base_lams + (lam_hi,) * tail_len]
@@ -2571,7 +2630,7 @@ def evaluate_block_l2_fold(
                     tail = [lam_hi] * tail_len
                     tail[off] = lam
                     seeded_anchors.append(base_lams + tuple(tail))
-        aug_lams, aug_oof, aug_evals, aug_failed_pts, aug_all_failed = _optimize_block_subset(
+        aug_lams, aug_oof, aug_evals, aug_failed_pts, aug_all_failed, aug_scales = _optimize_block_subset(
             n_blocks, extra_anchors=seeded_anchors
         )
         guard_info = inner_cv_balanced_accuracy_1se_guard(
@@ -2587,13 +2646,15 @@ def evaluate_block_l2_fold(
             active_indices = tuple(range(n_blocks))
             picked_lambdas = aug_lams
             inner_all_failed = aug_all_failed
+            active_anchor2_scales = aug_scales
         else:
             active_indices = tuple(range(base_n))
             picked_lambdas = base_lams
             inner_all_failed = base_all_failed
+            active_anchor2_scales = base_scales
     else:
-        picked_lambdas, _, evaluated_candidates, inner_failed_points, inner_all_failed = _optimize_block_subset(
-            n_blocks
+        picked_lambdas, _, evaluated_candidates, inner_failed_points, inner_all_failed, active_anchor2_scales = (
+            _optimize_block_subset(n_blocks)
         )
         active_indices = tuple(range(n_blocks))
         guard_info = {
@@ -2659,6 +2720,8 @@ def evaluate_block_l2_fold(
         "active_block_indices": active_indices,
         "active_block_names": tuple(arm.name for arm in active_arms),
         "block_widths": tuple(int(b.shape[1]) for b in outer_tr_blocks),
+        "anchor2_scaling": anchor2_scaling,
+        "anchor2_block_scales": active_anchor2_scales,
         "guard": guard_info,
         "encoders": fitted_encoders,
         "coef": refit["coef"].copy(),
