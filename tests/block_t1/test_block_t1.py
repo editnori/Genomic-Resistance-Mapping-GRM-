@@ -868,6 +868,45 @@ class TestBlockT1AggregationHolmAndSanitizer(unittest.TestCase):
         self.assertIn("locked_analytic_bal_1p5_vs_oof_ba_reference", rep["tradeoff_cards"])
         self.assertFalse(rep["gp_applicability_uq"]["conformal_rescaling_allowed"])
 
+        # Step 8 cache validator must invalidate legacy or mismatched-flag caches.
+        legacy_cache = [{"dataset": "escherichia_coli__ciprofloxacin"}]
+        self.assertFalse(
+            spr._step8_cache_is_valid(
+                legacy_cache,
+                {"escherichia_coli__ciprofloxacin"},
+                enable_selective_triage=True,
+                include_legacy_blocks34=False,
+                block2_guard_1se=True,
+            )
+        )
+        valid_cache = [{
+            "dataset": "escherichia_coli__ciprofloxacin",
+            "selective_triage": rep,
+            "step8_cache_flags": {
+                "enable_selective_triage": True,
+                "include_legacy_blocks34": False,
+                "block2_guard_1se": True,
+            },
+        }]
+        self.assertTrue(
+            spr._step8_cache_is_valid(
+                valid_cache,
+                {"escherichia_coli__ciprofloxacin"},
+                enable_selective_triage=True,
+                include_legacy_blocks34=False,
+                block2_guard_1se=True,
+            )
+        )
+        self.assertFalse(
+            spr._step8_cache_is_valid(
+                valid_cache,
+                {"escherichia_coli__ciprofloxacin"},
+                enable_selective_triage=False,
+                include_legacy_blocks34=False,
+                block2_guard_1se=True,
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -770,6 +770,35 @@ def _eval_one_dataset_worker(payload: Dict[str, Any]) -> Dict[str, Any]:
     return out_ds
 
 
+def _step8_cache_is_valid(
+    cached: Any,
+    want_ids: Set[str],
+    *,
+    enable_selective_triage: bool,
+    include_legacy_blocks34: bool,
+    block2_guard_1se: bool,
+) -> bool:
+    """Validate that cached Step 8 dataset outputs match the requested dataset IDs and run flags."""
+    if not isinstance(cached, list) or not cached:
+        return False
+    if not all(isinstance(r, dict) for r in cached):
+        return False
+    cached_ids = {r.get("dataset") for r in cached}
+    if cached_ids != want_ids:
+        return False
+    for r in cached:
+        has_triage = r.get("selective_triage") is not None
+        if bool(enable_selective_triage) != has_triage:
+            return False
+        if r.get("step8_cache_flags") != {
+            "enable_selective_triage": bool(enable_selective_triage),
+            "include_legacy_blocks34": bool(include_legacy_blocks34),
+            "block2_guard_1se": bool(block2_guard_1se),
+        }:
+            return False
+    return True
+
+
 def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     """Execute full one-shot Area 4B Block T1 scoring for one species."""
     t0 = time.time()
@@ -1082,12 +1111,25 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     for pl in ds_payloads:
         pl["scan_threads"] = scan_threads
 
+    step8_enable_triage = not bool(getattr(args, "disable_selective_triage", False))
+    step8_include_legacy = bool(getattr(args, "include_legacy_blocks34", False))
+    step8_block2_guard = not bool(getattr(args, "disable_block2_1se_guard", False))
+    step8_flags = {
+        "enable_selective_triage": step8_enable_triage,
+        "include_legacy_blocks34": step8_include_legacy,
+        "block2_guard_1se": step8_block2_guard,
+    }
     step8_cache_path = work_dir / "step8_datasets_cache.json"
     if step8_cache_path.exists() and step8_cache_path.stat().st_size > 100:
         cached = json.loads(step8_cache_path.read_text(encoding="utf-8"))
-        cached_ids = {r.get("dataset") for r in cached if isinstance(r, dict)}
         want_ids = {pl["ds_id"] for pl in ds_payloads}
-        if cached_ids == want_ids:
+        if _step8_cache_is_valid(
+            cached,
+            want_ids,
+            enable_selective_triage=step8_enable_triage,
+            include_legacy_blocks34=step8_include_legacy,
+            block2_guard_1se=step8_block2_guard,
+        ):
             dataset_results = cached
         else:
             dataset_results = []
@@ -1102,6 +1144,8 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             with concurrent.futures.ProcessPoolExecutor(max_workers=ds_workers) as ex:
                 dataset_results = list(ex.map(_eval_one_dataset_worker, ds_payloads))
             dataset_results.sort(key=lambda r: ds_order.get(r["dataset"], 0))
+        for rec in dataset_results:
+            rec["step8_cache_flags"] = dict(step8_flags)
         step8_cache_path.write_text(json.dumps(dataset_results, indent=2, sort_keys=True), encoding="utf-8")
 
     # 9. Quantitative MIC Evaluation (`P3`) via Native Audited Rust `grm learn --exp-mic --fold-file`
