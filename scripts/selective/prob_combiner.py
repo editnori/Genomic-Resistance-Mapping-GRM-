@@ -418,6 +418,27 @@ def _binary_log_loss_per_model(
     return np.mean(losses, axis=0)
 
 
+def _validate_positive_int(value: Any, name: str) -> int:
+    """Require a strict integer >= 1 (rejecting bools, floats, and non-integers)."""
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or int(value) < 1:
+        raise ValueError(f"{name} must be an integer >= 1, got {value!r}")
+    return int(value)
+
+
+def _sanitize_selection_diagnostics(diag: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a zero-ID copy of selection diagnostics without verbatim caller family labels."""
+    clean = dict(diag)
+    raw_counts = clean.pop("selected_family_counts", None)
+    if isinstance(raw_counts, dict):
+        hashed = {
+            f"fam_{hashlib.sha256(str(k).encode('utf-8')).hexdigest()[:12]}": int(v)
+            for k, v in sorted(raw_counts.items())
+        }
+        clean["n_selected_families"] = len(raw_counts)
+        clean["selected_family_counts_hashed"] = dict(sorted(hashed.items()))
+    return clean
+
+
 def deduplicate_and_quota_views(
     oof_probs_matrix: Union[np.ndarray, Sequence[Any]],
     y_train: Union[np.ndarray, Sequence[int]],
@@ -442,10 +463,10 @@ def deduplicate_and_quota_views(
         raise ValueError(f"eps must lie in (0, 0.5), got {eps}")
     if not math.isfinite(min_l1_dedup) or float(min_l1_dedup) < 0.0:
         raise ValueError(f"min_l1_dedup must be finite and >= 0, got {min_l1_dedup}")
-    if max_per_family is not None and (isinstance(max_per_family, bool) or int(max_per_family) < 1):
-        raise ValueError(f"max_per_family must be an integer >= 1, got {max_per_family}")
-    if top_k is not None and (isinstance(top_k, bool) or int(top_k) < 1):
-        raise ValueError(f"top_k must be an integer >= 1, got {top_k}")
+    quota = _validate_positive_int(max_per_family, "max_per_family") if max_per_family is not None else None
+    top_k_int = _validate_positive_int(top_k, "top_k") if top_k is not None else None
+    if quota is not None and families is None:
+        raise ValueError("families must be provided when max_per_family is set")
 
     arr = np.asarray(oof_probs_matrix, dtype=np.float64)
     if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
@@ -468,17 +489,18 @@ def deduplicate_and_quota_views(
     if families is None:
         fams = [f"family_{j}" for j in range(n_models)]
     else:
-        fams = [str(f) for f in families]
+        fams = [str(f).strip() for f in families]
         if len(fams) != n_models:
             raise ValueError(
                 f"families length ({len(fams)}) does not match oof_probs_matrix columns ({n_models})"
             )
+        if any(not f for f in fams):
+            raise ValueError("families entries must be non-empty strings")
 
     losses = _binary_log_loss_per_model(arr, y_bin, eps=float(eps))
     ranked = sorted(range(n_models), key=lambda j: (round(float(losses[j]), 12), j))
-    limit_k = n_models if top_k is None else min(int(top_k), n_models)
+    limit_k = n_models if top_k_int is None else min(top_k_int, n_models)
     dedup_floor = float(min_l1_dedup)
-    quota = int(max_per_family) if max_per_family is not None else None
 
     selected: List[int] = []
     fam_counts: Counter[str] = Counter()
@@ -521,13 +543,15 @@ def deduplicate_and_quota_views(
 
 
 def _to_prob_matrix(probs: Union[np.ndarray, Sequence[Any]]) -> Tuple[np.ndarray, bool]:
-    """Normalize 1D binary probabilities `(n,)` to `(n, 2)` `[1 - p, p]`, or pass 2D `(n, K)`."""
+    """Normalize 1D binary probabilities `(n,)` to `(n, 2)` `[1 - p, p]`, or validate 2D `(n, K)` simplex rows."""
     arr = np.asarray(probs, dtype=np.float64)
     if arr.ndim == 1:
         if arr.size == 0:
             raise ValueError("probs must be non-empty")
         if not np.all(np.isfinite(arr)):
             raise ValueError("probs must contain only finite values")
+        if np.any(arr < -1e-12) or np.any(arr > 1.0 + 1e-12):
+            raise ValueError("1D probs must contain probabilities in [0, 1]")
         p1 = np.clip(arr, 0.0, 1.0)
         return np.column_stack([1.0 - p1, p1]), True
     if arr.ndim == 2:
@@ -537,7 +561,14 @@ def _to_prob_matrix(probs: Union[np.ndarray, Sequence[Any]]) -> Tuple[np.ndarray
             )
         if not np.all(np.isfinite(arr)):
             raise ValueError("probs must contain only finite values")
-        return arr, False
+        if np.any(arr < -1e-12) or np.any(arr > 1.0 + 1e-12):
+            raise ValueError("2D probs must contain probabilities in [0, 1]")
+        row_sums = np.sum(arr, axis=1)
+        if not np.all(np.isclose(row_sums, 1.0, atol=1e-6)):
+            raise ValueError("2D probs rows must sum to 1.0")
+        clipped = np.clip(arr, 0.0, 1.0)
+        norm_sums = np.sum(clipped, axis=1, keepdims=True)
+        return clipped / norm_sums, False
     raise ValueError(f"probs must be 1D or 2D, got ndim={arr.ndim}")
 
 
@@ -746,8 +777,9 @@ def apply_locked_payoff(
 
     scores = P_mat @ M
     if n_classes == 2:
-        # Deterministic boundary tie-break matching `p >= threshold` when `M = diag(t, 1 - t)`.
-        return (scores[:, 1] >= scores[:, 0] - 1e-15).astype(np.int8)
+        # Exact IEEE-754 boundary tie-break matching `p >= threshold` when `M = diag(t, 1 - t)`
+        # without flipping representable values strictly below threshold (e.g., nextafter(0.5, 0.0)).
+        return (scores[:, 1] >= scores[:, 0]).astype(np.int8)
     return np.argmax(scores, axis=1).astype(np.int64)
 
 
@@ -814,16 +846,17 @@ class CalibratedProbCombiner:
             )
         if not math.isfinite(huber_delta) or float(huber_delta) <= 0.0:
             raise ValueError(f"huber_delta must be finite and > 0, got {huber_delta}")
-        if int(huber_n_iter) < 1:
-            raise ValueError(f"huber_n_iter must be >= 1, got {huber_n_iter}")
+        huber_n_iter_int = _validate_positive_int(huber_n_iter, "huber_n_iter")
         if not math.isfinite(eps) or not (0.0 < float(eps) < 0.5):
             raise ValueError(f"eps must lie in (0, 0.5), got {eps}")
         if min_l1_dedup is not None and (not math.isfinite(min_l1_dedup) or float(min_l1_dedup) < 0.0):
             raise ValueError(f"min_l1_dedup must be finite and >= 0, got {min_l1_dedup}")
-        if max_per_family is not None and (isinstance(max_per_family, bool) or int(max_per_family) < 1):
-            raise ValueError(f"max_per_family must be an integer >= 1, got {max_per_family}")
-        if top_k is not None and (isinstance(top_k, bool) or int(top_k) < 1):
-            raise ValueError(f"top_k must be an integer >= 1, got {top_k}")
+        max_per_family_int = (
+            _validate_positive_int(max_per_family, "max_per_family")
+            if max_per_family is not None
+            else None
+        )
+        top_k_int = _validate_positive_int(top_k, "top_k") if top_k is not None else None
         if payoff_mode is not None and payoff_mode not in VALID_PAYOFF_MODES:
             raise ValueError(
                 f"Unknown payoff_mode {payoff_mode!r}; expected one of {VALID_PAYOFF_MODES}"
@@ -841,11 +874,11 @@ class CalibratedProbCombiner:
         self.min_threshold: float = float(min_threshold)
         self.max_threshold: float = float(max_threshold)
         self.huber_delta: float = float(huber_delta)
-        self.huber_n_iter: int = int(huber_n_iter)
+        self.huber_n_iter: int = huber_n_iter_int
         self.eps: float = float(eps)
         self.min_l1_dedup: Optional[float] = float(min_l1_dedup) if min_l1_dedup is not None else None
-        self.max_per_family: Optional[int] = int(max_per_family) if max_per_family is not None else None
-        self.top_k: Optional[int] = int(top_k) if top_k is not None else None
+        self.max_per_family: Optional[int] = max_per_family_int
+        self.top_k: Optional[int] = top_k_int
         self.payoff_mode: Optional[str] = str(payoff_mode) if payoff_mode is not None else None
 
         # Fitted state
@@ -1041,11 +1074,15 @@ class CalibratedProbCombiner:
             "threshold_mode": self.threshold_mode,
             "vme_cost": round(self.vme_cost, 12),
             "me_cost": round(self.me_cost, 12),
+            "eps": round(self.eps, 12),
             "n_train": self.n_train_,
             "n_models": self.n_models_,
             "weights": [round(float(x), 12) for x in self.weights_],
             "threshold": round(self.threshold_, 12),
         }
+        if self.method == "pseudo_huber_logit":
+            payload["huber_delta"] = round(self.huber_delta, 12)
+            payload["huber_n_iter"] = int(self.huber_n_iter)
         if self._selection_enabled():
             payload["min_l1_dedup"] = (
                 round(self.min_l1_dedup, 12) if self.min_l1_dedup is not None else None
@@ -1076,6 +1113,7 @@ class CalibratedProbCombiner:
             "threshold_mode": self.threshold_mode,
             "vme_cost": self.vme_cost,
             "me_cost": self.me_cost,
+            "eps": self.eps,
             "n_train": self.n_train_,
             "n_models": self.n_models_,
             "n_selected_models": self.n_selected_models_,
@@ -1087,11 +1125,16 @@ class CalibratedProbCombiner:
             "threshold_diagnostics": dict(self.threshold_diagnostics_),
             "predictor_fingerprint": self.state_fingerprint(),
         }
+        if self.method == "pseudo_huber_logit":
+            out["huber_delta"] = self.huber_delta
+            out["huber_n_iter"] = self.huber_n_iter
         if self._selection_enabled():
             out["min_l1_dedup"] = self.min_l1_dedup
             out["max_per_family"] = self.max_per_family
             out["top_k"] = self.top_k
-            out["selection_diagnostics"] = dict(self.selection_diagnostics_)
+            out["selection_diagnostics"] = _sanitize_selection_diagnostics(
+                self.selection_diagnostics_
+            )
         if self.payoff_mode is not None and self.payoff_matrix_ is not None:
             out["payoff_mode"] = self.payoff_mode
             out["payoff_matrix"] = [

@@ -448,6 +448,101 @@ class TestZeroCloneQuotaAndLockedPayoff(unittest.TestCase):
         self.assertEqual(pred_129.dtype, np.int64)
         self.assertEqual(pred_129.tolist(), [128, 0])
 
+    def test_hardened_contracts_cover_all_six_audit_edge_cases(self):
+        import json
+
+        P_oof = np.array(
+            [
+                [0.10, 0.25, 0.80],
+                [0.20, 0.35, 0.70],
+                [0.85, 0.75, 0.20],
+                [0.90, 0.80, 0.15],
+            ],
+            dtype=np.float64,
+        )
+        y_oof = np.array([0, 0, 1, 1], dtype=np.int8)
+
+        # 1. Missing family metadata when max_per_family is set must fail closed (not bypass quota).
+        with self.assertRaises(ValueError):
+            deduplicate_and_quota_views(P_oof, y_oof, max_per_family=1)
+        with self.assertRaises(ValueError):
+            CalibratedProbCombiner(max_per_family=1).fit(P_oof, y_oof)
+        with self.assertRaises(ValueError):
+            deduplicate_and_quota_views(P_oof, y_oof, families=["lin", "  ", "tree"], max_per_family=1)
+
+        # 2. Fractional or non-integer top_k / max_per_family / huber_n_iter must fail closed.
+        for bad in (1.7, 2.0, "2", True):
+            with self.assertRaises(ValueError):
+                deduplicate_and_quota_views(P_oof, y_oof, top_k=bad)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                deduplicate_and_quota_views(
+                    P_oof, y_oof, families=["a", "b", "c"], max_per_family=bad  # type: ignore[arg-type]
+                )
+            with self.assertRaises(ValueError):
+                CalibratedProbCombiner(top_k=bad)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                CalibratedProbCombiner(max_per_family=bad)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                CalibratedProbCombiner(huber_n_iter=bad)  # type: ignore[arg-type]
+
+        # 3. Invalid probability matrices (all-zero row, negative entry, non-unit sum, out-of-range 1D).
+        M_id = np.eye(2, dtype=np.float64)
+        for bad_probs in (
+            np.array([[0.0, 0.0]], dtype=np.float64),
+            np.array([[-0.1, 1.1]], dtype=np.float64),
+            np.array([[0.3, 0.3]], dtype=np.float64),
+            np.array([-0.05, 0.5], dtype=np.float64),
+            np.array([0.5, 1.05], dtype=np.float64),
+        ):
+            with self.assertRaises(ValueError):
+                apply_locked_payoff(bad_probs, M_id)
+            with self.assertRaises(ValueError):
+                fit_locked_asymmetric_payoff(bad_probs, mode="emcc")
+
+        # 4. Exact boundary precision: nextafter(t, 0.0) must NOT flip positive at threshold t.
+        for t in (0.1, 0.3, 0.5, 0.7, 0.9):
+            M_t = np.array([[t, 0.0], [0.0, 1.0 - t]], dtype=np.float64)
+            p_edge = np.array([np.nextafter(t, 0.0), t, np.nextafter(t, 1.0)], dtype=np.float64)
+            calls = apply_locked_payoff(p_edge, M_t)
+            self.assertEqual(calls.tolist(), [0, 1, 1], f"Boundary mismatch at threshold={t}")
+
+        # 5. State fingerprint must distinguish different eps and Huber parameters that alter predictions.
+        P_ext = np.array([[0.0, 0.99], [0.99, 0.0]], dtype=np.float64)
+        c_eps_a = CalibratedProbCombiner(
+            method="fisher_rao_l2", weighting="equal", eps=1e-6, payoff_mode="analytic_bayes"
+        ).fit(P_oof[:, :2], y_oof)
+        c_eps_b = CalibratedProbCombiner(
+            method="fisher_rao_l2", weighting="equal", eps=1e-2, payoff_mode="analytic_bayes"
+        ).fit(P_oof[:, :2], y_oof)
+        self.assertNotEqual(c_eps_a.state_fingerprint(), c_eps_b.state_fingerprint())
+        self.assertGreater(
+            float(np.max(np.abs(c_eps_a.predict_proba(P_ext) - c_eps_b.predict_proba(P_ext)))), 1e-2
+        )
+
+        c_hub_a = CalibratedProbCombiner(
+            method="pseudo_huber_logit", weighting="equal", huber_delta=0.5, huber_n_iter=5
+        ).fit(P_oof[:, :2], y_oof)
+        c_hub_b = CalibratedProbCombiner(
+            method="pseudo_huber_logit", weighting="equal", huber_delta=2.0, huber_n_iter=5
+        ).fit(P_oof[:, :2], y_oof)
+        self.assertNotEqual(c_hub_a.state_fingerprint(), c_hub_b.state_fingerprint())
+
+        # 6. Zero-ID serialization: caller-supplied family names must never appear verbatim in to_dict().
+        sensitive_fams = ["SAMN99999999", "GCF_000001405.40", "PRJNA123456"]
+        c_zero = CalibratedProbCombiner(
+            method="fisher_rao_l2",
+            weighting="equal",
+            min_l1_dedup=DEFAULT_MIN_L1_DEDUP,
+            max_per_family=1,
+        ).fit(P_oof, y_oof, families=sensitive_fams)
+        serialized = json.dumps(c_zero.to_dict(), sort_keys=True)
+        for forbidden in sensitive_fams:
+            self.assertNotIn(forbidden, serialized)
+        sel_diag = c_zero.to_dict()["selection_diagnostics"]
+        self.assertNotIn("selected_family_counts", sel_diag)
+        self.assertEqual(sel_diag["n_selected_families"], 3)
+        self.assertEqual(sum(sel_diag["selected_family_counts_hashed"].values()), 3)
+
     def test_pure_numpy_module_has_zero_scipy_dependency(self):
         source = (REPO / "scripts" / "selective" / "prob_combiner.py").read_text(encoding="utf-8")
         self.assertNotIn("import scipy", source)
