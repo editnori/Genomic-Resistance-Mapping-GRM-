@@ -34,11 +34,14 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 import numpy as np
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
+SELECTIVE_DIR = SCRIPT_DIR.parent / "selective"
+for _p in (SCRIPT_DIR, SELECTIVE_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 import aggregate_t1 as agg  # noqa: E402
 import curate_t1 as cur  # noqa: E402
+import eval_guardrails as eg  # noqa: E402
 import features_t1 as feat  # noqa: E402
 
 # AMRFinderPlus `--organism` flag per species slug (exact C3 parity).
@@ -493,6 +496,9 @@ def evaluate_clinical_calibration_suite(
     }
 
 
+evaluate_selective_triage_suite = eg.evaluate_selective_triage_suite
+
+
 def _summarize_conformal_sets(yb: np.ndarray, in_r: np.ndarray, in_s: np.ndarray) -> Dict[str, float]:
     inc_r = np.asarray(in_r, dtype=bool)
     inc_s = np.asarray(in_s, dtype=bool)
@@ -550,6 +556,7 @@ def _eval_one_dataset_worker(payload: Dict[str, Any]) -> Dict[str, Any]:
     scan_threads = int(payload.get("scan_threads", 1))
     include_legacy_blocks34 = bool(payload.get("include_legacy_blocks34", False))
     block2_guard_1se = bool(payload.get("block2_guard_1se", True))
+    enable_selective_triage = bool(payload.get("enable_selective_triage", True))
 
     tr_gids = [g for g, _ in tr_samples]
     y_tr = np.array([lbl for _, lbl in tr_samples], dtype=bool)
@@ -694,7 +701,43 @@ def _eval_one_dataset_worker(payload: Dict[str, Any]) -> Dict[str, Any]:
         vivli_priors,
     )
 
-    return {
+    selective_triage_clean: Optional[Dict[str, Any]] = None
+    if enable_selective_triage and int(clean_mask.sum()) > 0:
+        oof_views = np.column_stack([
+            fit_full.oof_probs_platt,
+            fit_b0_b1.oof_probs_platt,
+            fit_b1.oof_probs_platt,
+            fit_b12.oof_probs_platt,
+        ])
+        te_views = np.column_stack([
+            fit_full.test_probs_platt[clean_mask],
+            fit_b0_b1.test_probs_platt[clean_mask],
+            fit_b1.test_probs_platt[clean_mask],
+            fit_b12.test_probs_platt[clean_mask],
+        ])
+        uq_tr_parts: List[np.ndarray] = []
+        uq_te_parts: List[np.ndarray] = []
+        clean_te_idx = te_idx[clean_mask]
+        for _, spec in b0_b1_specs:
+            xb_tr, xb_te, _ = spec.fit_transform_pair(tr_idx, clean_te_idx, y_tr)
+            if xb_tr.shape[1] > 0:
+                uq_tr_parts.append(np.asarray(xb_tr, dtype=np.float64))
+                uq_te_parts.append(np.asarray(xb_te, dtype=np.float64))
+        X_uq_tr = np.concatenate(uq_tr_parts, axis=1) if uq_tr_parts else None
+        X_uq_te = np.concatenate(uq_te_parts, axis=1) if uq_te_parts else None
+        selective_triage_clean = evaluate_selective_triage_suite(
+            oof_views,
+            y_tr,
+            te_views,
+            y_te[clean_mask],
+            view_families=("area4b_full", "block0_b1", "block1_amr", "block12_kmer"),
+            dataset=ds_id,
+            species=species,
+            X_uq_train=X_uq_tr,
+            X_uq_test=X_uq_te,
+        )
+
+    out_ds: Dict[str, Any] = {
         "dataset": ds_id,
         "species": species,
         "drug": drug_slug,
@@ -722,6 +765,38 @@ def _eval_one_dataset_worker(payload: Dict[str, Any]) -> Dict[str, Any]:
         "dedup_clean_second_look_20261112": _eval_subset(clean_mask & second_look_mask),
         "clinical_calibration": cal_clean,
     }
+    if selective_triage_clean is not None:
+        out_ds["selective_triage"] = selective_triage_clean
+    return out_ds
+
+
+def _step8_cache_is_valid(
+    cached: Any,
+    want_ids: Set[str],
+    *,
+    enable_selective_triage: bool,
+    include_legacy_blocks34: bool,
+    block2_guard_1se: bool,
+) -> bool:
+    """Validate that cached Step 8 dataset outputs match the requested dataset IDs and run flags."""
+    if not isinstance(cached, list) or not cached:
+        return False
+    if not all(isinstance(r, dict) for r in cached):
+        return False
+    cached_ids = {r.get("dataset") for r in cached}
+    if cached_ids != want_ids:
+        return False
+    for r in cached:
+        has_triage = r.get("selective_triage") is not None
+        if bool(enable_selective_triage) != has_triage:
+            return False
+        if r.get("step8_cache_flags") != {
+            "enable_selective_triage": bool(enable_selective_triage),
+            "include_legacy_blocks34": bool(include_legacy_blocks34),
+            "block2_guard_1se": bool(block2_guard_1se),
+        }:
+            return False
+    return True
 
 
 def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
@@ -1028,6 +1103,7 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             "vivli_priors": vivli_priors,
             "include_legacy_blocks34": bool(getattr(args, "include_legacy_blocks34", False)),
             "block2_guard_1se": not bool(getattr(args, "disable_block2_1se_guard", False)),
+            "enable_selective_triage": not bool(getattr(args, "disable_selective_triage", False)),
         })
 
     ds_workers = max(1, min(int(args.ds_workers), len(ds_payloads)))
@@ -1035,12 +1111,25 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     for pl in ds_payloads:
         pl["scan_threads"] = scan_threads
 
+    step8_enable_triage = not bool(getattr(args, "disable_selective_triage", False))
+    step8_include_legacy = bool(getattr(args, "include_legacy_blocks34", False))
+    step8_block2_guard = not bool(getattr(args, "disable_block2_1se_guard", False))
+    step8_flags = {
+        "enable_selective_triage": step8_enable_triage,
+        "include_legacy_blocks34": step8_include_legacy,
+        "block2_guard_1se": step8_block2_guard,
+    }
     step8_cache_path = work_dir / "step8_datasets_cache.json"
     if step8_cache_path.exists() and step8_cache_path.stat().st_size > 100:
         cached = json.loads(step8_cache_path.read_text(encoding="utf-8"))
-        cached_ids = {r.get("dataset") for r in cached if isinstance(r, dict)}
         want_ids = {pl["ds_id"] for pl in ds_payloads}
-        if cached_ids == want_ids:
+        if _step8_cache_is_valid(
+            cached,
+            want_ids,
+            enable_selective_triage=step8_enable_triage,
+            include_legacy_blocks34=step8_include_legacy,
+            block2_guard_1se=step8_block2_guard,
+        ):
             dataset_results = cached
         else:
             dataset_results = []
@@ -1055,6 +1144,8 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             with concurrent.futures.ProcessPoolExecutor(max_workers=ds_workers) as ex:
                 dataset_results = list(ex.map(_eval_one_dataset_worker, ds_payloads))
             dataset_results.sort(key=lambda r: ds_order.get(r["dataset"], 0))
+        for rec in dataset_results:
+            rec["step8_cache_flags"] = dict(step8_flags)
         step8_cache_path.write_text(json.dumps(dataset_results, indent=2, sort_keys=True), encoding="utf-8")
 
     # 9. Quantitative MIC Evaluation (`P3`) via Native Audited Rust `grm learn --exp-mic --fold-file`
@@ -1899,6 +1990,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--disable-block2-1se-guard",
         action="store_true",
         help="Opt-in legacy unguarded Block 2 admission (default: Area 4B-v2 1-SE inner-CV guard)",
+    )
+    ap.add_argument(
+        "--disable-selective-triage",
+        action="store_true",
+        help="Disable live Wave 12B/13B Zero-Clone + LOCKED_M + sigma_GP selective triage suite",
     )
     ap.add_argument(
         "--mic-arms",
