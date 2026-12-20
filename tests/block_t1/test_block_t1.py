@@ -839,6 +839,35 @@ class TestBlockT1AggregationHolmAndSanitizer(unittest.TestCase):
             self.assertTrue(math.isfinite(agg_res["holm_primary_dedup_clean"]["P4"]["median_lswc_cov_alpha10"]))
             self.assertTrue(math.isfinite(agg_res["holm_primary_dedup_clean"]["P4"]["median_mondrian_abs_gap_alpha10"]))
 
+    def test_species_runner_wires_live_selective_triage_suite(self) -> None:
+        rng = np.random.default_rng(20261220)
+        y_tr = (rng.random(80) < 0.30).astype(np.int8)
+        y_te = (rng.random(40) < 0.30).astype(np.int8)
+        p_tr = np.column_stack([
+            np.where(y_tr == 1, rng.uniform(0.65, 0.95, 80), rng.uniform(0.05, 0.35, 80)),
+            np.where(y_tr == 1, rng.uniform(0.60, 0.90, 80), rng.uniform(0.10, 0.40, 80)),
+        ])
+        p_te = np.column_stack([
+            np.where(y_te == 1, rng.uniform(0.65, 0.95, 40), rng.uniform(0.05, 0.35, 40)),
+            np.where(y_te == 1, rng.uniform(0.60, 0.90, 40), rng.uniform(0.10, 0.40, 40)),
+        ])
+        X_tr = np.maximum(rng.normal(1.5, 0.3, size=(80, 6)), 0.05)
+        X_te = np.maximum(rng.normal(1.5, 0.3, size=(40, 6)), 0.05)
+        rep = spr.evaluate_selective_triage_suite(
+            p_tr,
+            y_tr,
+            p_te,
+            y_te,
+            view_families=("area4b_full", "block0_b1"),
+            dataset="escherichia_coli__ciprofloxacin",
+            species="escherichia_coli",
+            X_uq_train=X_tr,
+            X_uq_test=X_te,
+        )
+        self.assertEqual(rep["schema"], "grm-selective-triage-suite-v1")
+        self.assertIn("locked_analytic_bal_1p5_vs_oof_ba_reference", rep["tradeoff_cards"])
+        self.assertFalse(rep["gp_applicability_uq"]["conformal_rescaling_allowed"])
+
 
 if __name__ == "__main__":
     unittest.main()
