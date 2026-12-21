@@ -256,9 +256,38 @@ def aggregate_mics(mics: Sequence[Tuple[int, str]]) -> Optional[Tuple[int, str]]
     return (steps[len(steps) // 2], censor)
 
 
+def _reject_duplicate_json_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError("Duplicate JSON key detected")
+        out[k] = v
+    return out
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant is forbidden: {token!r}")
+
+
+def _parse_strict_json_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError("Non-finite JSON float overflow is forbidden")
+    return val
+
+
+def _json_loads_strict(text: str) -> Any:
+    return json.loads(
+        text,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_strict_json_float,
+    )
+
+
 def load_drug_map(drug_names_path: Path) -> Dict[str, str]:
     """Load `raw_lower -> canonical` map from `drug_names.json` (`names` or `drug_names` key) or `corpus.json`."""
-    doc = json.loads(drug_names_path.read_text(encoding="utf-8"))
+    doc = _json_loads_strict(drug_names_path.read_text(encoding="utf-8"))
     if isinstance(doc, dict):
         entries = doc.get("names", doc.get("drug_names", doc))
     else:
@@ -282,23 +311,267 @@ def load_drug_map(drug_names_path: Path) -> Dict[str, str]:
     return out
 
 
-def load_outside_study_genomes(candidates_tsv_gz: Optional[Path]) -> Set[str]:
-    """Return genome IDs scored in the 12 Nov outside-study test (for first/second-look split)."""
-    if candidates_tsv_gz is None or not candidates_tsv_gz.exists():
-        return set()
-    opener = gzip.open if candidates_tsv_gz.suffix == ".gz" else open
+OUTSIDE_STUDY_PAIRS_REQUIRED_COLS: frozenset[str] = frozenset({
+    "genome_id",
+    "dataset_id",
+    "call",
+    "genome_population",
+    "in_frozen_test",
+    "in_same_study_set",
+})
+OUTSIDE_STUDY_CANDIDATES_REQUIRED_COLS: frozenset[str] = frozenset({
+    "genome_id",
+    "population",
+    "on_eligible_dataset",
+})
+OUTSIDE_STUDY_SCORED_POPULATIONS: frozenset[str] = frozenset({
+    "primary (other-study)",
+    "same-study",
+})
+OUTSIDE_STUDY_KNOWN_POPULATIONS: frozenset[str] = frozenset({
+    "primary (other-study)",
+    "same-study",
+    "dropped",
+})
+OUTSIDE_STUDY_SCHEMA_CRITERIA: Dict[str, str] = {
+    "candidates": "outside_study_predicted_population",
+    "pairs": "outside_study_scored_rs_pairs",
+}
+
+
+def _parse_strict_bool_token(
+    raw: Optional[str],
+    *,
+    field_name: str,
+    row_num: int,
+    allow_empty: bool = False,
+) -> bool:
+    """Parse an explicit TSV boolean token fail-closed."""
+    tok = (raw or "").strip().lower()
+    if tok in ("1", "true", "yes"):
+        return True
+    if tok in ("0", "false", "no"):
+        return False
+    if allow_empty and tok == "":
+        return False
+    raise ValueError(
+        f"Malformed boolean value in column {field_name!r} at row {row_num}"
+    )
+
+
+def load_outside_study_genomes_with_metadata(
+    candidates_tsv_gz: Optional[Path],
+    *,
+    schema: str = "auto",
+) -> Tuple[Set[str], Dict[str, Any]]:
+    """Return outside-study genome IDs and explicit schema/criterion metadata (fail-closed).
+
+    Supports two distinct, explicitly labeled schemas matching `scripts/outside-study/`:
+    - ``candidates`` (`candidates.tsv[.gz]`): requires columns
+      `{genome_id, population, on_eligible_dataset}`; selects the outside-study
+      predicted population (`population in {"primary (other-study)", "same-study"}`
+      AND `on_eligible_dataset` truthy).
+    - ``pairs`` (`pairs.tsv[.gz]`): requires columns
+      `{genome_id, in_frozen_test, in_same_study_set}`; selects genomes with at least
+      one scored R/S pair (`in_frozen_test` OR `in_same_study_set` truthy).
+
+    Note that these two definitions are NOT identical (an eligible candidate whose only
+    pairs are `I`/`conflict`/`none` is included under `candidates` but not `pairs`).
+    Pass `schema="candidates"` or `schema="pairs"` to enforce one definition strictly.
+    """
+    if schema not in ("auto", "candidates", "pairs"):
+        raise ValueError(f"schema must be 'auto', 'candidates', or 'pairs', got {schema!r}")
+    if candidates_tsv_gz is None:
+        return set(), {
+            "outside_study_table_provided": False,
+            "outside_study_schema": None,
+            "outside_study_membership_criterion": None,
+            "outside_study_rows_read": 0,
+            "outside_study_genome_count": 0,
+        }
+    path = Path(candidates_tsv_gz)
+    if not path.is_file():
+        raise FileNotFoundError(f"Outside-study table does not exist: {path}")
+
+    opener = gzip.open if path.suffix == ".gz" else open
     scored: Set[str] = set()
-    with opener(candidates_tsv_gz, "rt", encoding="utf-8") as fh:
-        reader = csv.DictReader(fh, delimiter="\t")
-        for row in reader:
-            gid = (row.get("genome_id") or "").strip()
-            if not gid:
+    rows_read = 0
+    with opener(path, "rt", encoding="utf-8", newline="") as fh:
+        raw_reader = csv.reader(fh, delimiter="\t")
+        try:
+            header = next(raw_reader)
+        except StopIteration as exc:
+            raise ValueError(f"Outside-study table {path.name!r} is empty (missing header row)") from exc
+        if not header or all(col.strip() == "" for col in header):
+            raise ValueError(f"Outside-study table {path.name!r} has an empty header row")
+        if len(set(header)) != len(header):
+            counts = collections.Counter(header)
+            dup_positions = [idx for idx, col in enumerate(header, start=1) if counts[col] > 1]
+            n_dup_cols = sum(1 for cnt in counts.values() if cnt > 1)
+            raise ValueError(
+                f"Outside-study table {path.name!r} has {n_dup_cols} duplicate header column name(s) "
+                f"at 1-based column indices {dup_positions}"
+            )
+
+        header_set = set(header)
+        has_pairs = OUTSIDE_STUDY_PAIRS_REQUIRED_COLS.issubset(header_set)
+        has_candidates = OUTSIDE_STUDY_CANDIDATES_REQUIRED_COLS.issubset(header_set)
+
+        if has_pairs and has_candidates:
+            raise ValueError(
+                f"Outside-study table {path.name!r} header is ambiguous: contains both pairs "
+                f"columns ({sorted(OUTSIDE_STUDY_PAIRS_REQUIRED_COLS)}) and candidates columns "
+                f"({sorted(OUTSIDE_STUDY_CANDIDATES_REQUIRED_COLS)})"
+            )
+        if not has_pairs and not has_candidates:
+            missing_pairs = sorted(OUTSIDE_STUDY_PAIRS_REQUIRED_COLS - header_set)
+            missing_cands = sorted(OUTSIDE_STUDY_CANDIDATES_REQUIRED_COLS - header_set)
+            raise ValueError(
+                f"Outside-study table {path.name!r} schema mismatch: missing pairs columns "
+                f"{missing_pairs} and missing candidates columns {missing_cands}"
+            )
+
+        detected_schema = "pairs" if has_pairs else "candidates"
+        if schema != "auto" and detected_schema != schema:
+            raise ValueError(
+                f"Outside-study table {path.name!r} detected as {detected_schema!r} schema, "
+                f"but caller required schema={schema!r}"
+            )
+
+        col_idx = {col: idx for idx, col in enumerate(header)}
+        n_cols = len(header)
+        seen_candidate_gids: Set[str] = set()
+        seen_pair_keys: Set[Tuple[str, str]] = set()
+        seen_pair_gpop: Dict[str, str] = {}
+
+        for row_num, raw_row in enumerate(raw_reader, start=2):
+            if not raw_row or all(cell == "" for cell in raw_row):
                 continue
-            in_primary = (row.get("in_frozen_test") or "").strip().lower() in ("1", "true", "yes")
-            in_same = (row.get("in_same_study_set") or "").strip().lower() in ("1", "true", "yes")
-            if in_primary or in_same:
-                scored.add(gid)
-    return scored
+            if len(raw_row) != n_cols:
+                raise ValueError(
+                    f"Outside-study table {path.name!r} row {row_num} column count mismatch: "
+                    f"got {len(raw_row)}, expected {n_cols}"
+                )
+            rows_read += 1
+            gid = raw_row[col_idx["genome_id"]].strip()
+            if not gid:
+                raise ValueError(
+                    f"Outside-study table {path.name!r} row {row_num} has empty genome_id"
+                )
+
+            if detected_schema == "pairs":
+                ds_val = raw_row[col_idx["dataset_id"]].strip()
+                if not ds_val:
+                    raise ValueError(
+                        f"Outside-study pairs table {path.name!r} row {row_num} has empty dataset_id"
+                    )
+                pair_key = (ds_val, gid)
+                if pair_key in seen_pair_keys:
+                    raise ValueError(
+                        f"Outside-study pairs table {path.name!r} row {row_num} contains "
+                        f"duplicate (dataset_id, genome_id) entry"
+                    )
+                seen_pair_keys.add(pair_key)
+                in_primary = _parse_strict_bool_token(
+                    raw_row[col_idx["in_frozen_test"]],
+                    field_name="in_frozen_test",
+                    row_num=row_num,
+                )
+                in_same = _parse_strict_bool_token(
+                    raw_row[col_idx["in_same_study_set"]],
+                    field_name="in_same_study_set",
+                    row_num=row_num,
+                )
+                if in_primary and in_same:
+                    raise ValueError(
+                        f"Outside-study pairs table {path.name!r} row {row_num} has contradictory "
+                        f"flags: both in_frozen_test and in_same_study_set are true"
+                    )
+                gpop = raw_row[col_idx["genome_population"]].strip()
+                if gpop not in OUTSIDE_STUDY_KNOWN_POPULATIONS:
+                    raise ValueError(
+                        f"Outside-study pairs table {path.name!r} row {row_num} has unknown "
+                        f"genome_population; expected one of {sorted(OUTSIDE_STUDY_KNOWN_POPULATIONS)}"
+                    )
+                prev_gpop = seen_pair_gpop.get(gid)
+                if prev_gpop is not None and prev_gpop != gpop:
+                    raise ValueError(
+                        f"Outside-study pairs table {path.name!r} row {row_num} has conflicting "
+                        f"genome_population across rows for the same genome"
+                    )
+                seen_pair_gpop[gid] = gpop
+                if gpop == "dropped" and (in_primary or in_same):
+                    raise ValueError(
+                        f"Outside-study pairs table {path.name!r} row {row_num} has "
+                        f"genome_population='dropped' with active frozen/same-study flag"
+                    )
+                if gpop == "primary (other-study)" and in_same:
+                    raise ValueError(
+                        f"Outside-study pairs table {path.name!r} row {row_num} mixes "
+                        f"primary genome_population with in_same_study_set=true"
+                    )
+                if gpop == "same-study" and in_primary:
+                    raise ValueError(
+                        f"Outside-study pairs table {path.name!r} row {row_num} mixes "
+                        f"same-study genome_population with in_frozen_test=true"
+                    )
+                call_val = raw_row[col_idx["call"]].strip()
+                if (in_primary or in_same) and call_val not in ("R", "S"):
+                    raise ValueError(
+                        f"Outside-study pairs table {path.name!r} row {row_num} flags "
+                        f"non-R/S call as in_frozen_test/in_same_study_set"
+                    )
+                if in_primary or in_same:
+                    scored.add(gid)
+            else:
+                if gid in seen_candidate_gids:
+                    raise ValueError(
+                        f"Outside-study candidates table {path.name!r} row {row_num} contains "
+                        f"duplicate genome_id entry"
+                    )
+                seen_candidate_gids.add(gid)
+                pop = raw_row[col_idx["population"]].strip()
+                if pop not in OUTSIDE_STUDY_KNOWN_POPULATIONS:
+                    raise ValueError(
+                        f"Outside-study candidates table {path.name!r} row {row_num} has unknown "
+                        f"population; expected one of {sorted(OUTSIDE_STUDY_KNOWN_POPULATIONS)}"
+                    )
+                on_elig = _parse_strict_bool_token(
+                    raw_row[col_idx["on_eligible_dataset"]],
+                    field_name="on_eligible_dataset",
+                    row_num=row_num,
+                    allow_empty=(pop == "dropped"),
+                )
+                if pop == "dropped" and on_elig:
+                    raise ValueError(
+                        f"Outside-study candidates table {path.name!r} row {row_num} has "
+                        f"contradictory population='dropped' with on_eligible_dataset=true"
+                    )
+                if pop in OUTSIDE_STUDY_SCORED_POPULATIONS and on_elig:
+                    scored.add(gid)
+
+    if rows_read == 0:
+        raise ValueError(
+            f"Outside-study {detected_schema} table {path.name!r} contains header only (0 data rows)"
+        )
+
+    return scored, {
+        "outside_study_table_provided": True,
+        "outside_study_schema": detected_schema,
+        "outside_study_membership_criterion": OUTSIDE_STUDY_SCHEMA_CRITERIA[detected_schema],
+        "outside_study_rows_read": rows_read,
+        "outside_study_genome_count": len(scored),
+    }
+
+
+def load_outside_study_genomes(
+    candidates_tsv_gz: Optional[Path],
+    *,
+    schema: str = "auto",
+) -> Set[str]:
+    """Return outside-study genome IDs (fail-closed wrapper over `load_outside_study_genomes_with_metadata`)."""
+    gids, _ = load_outside_study_genomes_with_metadata(candidates_tsv_gz, schema=schema)
+    return gids
 
 
 def open_jsonl(path: Path):
