@@ -139,8 +139,8 @@ class PlattScaler:
 
         def objective(a_val: float, b_val: float) -> float:
             eta = a_val * z + b_val
-            # Stable log(1 + exp(eta)) - targets * eta
-            loss_vec = np.where(eta >= 0.0, eta + np.log1p(np.exp(-eta)), np.log1p(np.exp(eta))) - targets * eta
+            # Stable log(1 + exp(eta)) - targets * eta without evaluating overflowing exp branches.
+            loss_vec = np.maximum(eta, 0.0) + np.log1p(np.exp(-np.abs(eta))) - targets * eta
             return float(loss_vec.mean()) + 0.5 * reg * ((a_val - 1.0) ** 2 + b_val ** 2)
 
         for _ in range(self.max_iter):
