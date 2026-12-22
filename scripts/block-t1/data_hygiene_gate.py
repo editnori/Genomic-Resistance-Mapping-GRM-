@@ -136,12 +136,12 @@ class HygieneReport:
     schema: str = GATE_SCHEMA
 
     def to_dict(self) -> Dict[str, Any]:
+        """Serialize stable results. Runtime telemetry stays on the report object."""
         return {
             "schema": self.schema,
             "passed": bool(self.passed),
             "n_rows": int(self.n_rows),
             "n_cohorts": int(self.n_cohorts),
-            "elapsed_seconds": round(float(self.elapsed_seconds), 6),
             "assertions": [a.to_dict() for a in self.assertions],
             "flagged_cohorts": [dict(fc) for fc in self.flagged_cohorts],
         }
