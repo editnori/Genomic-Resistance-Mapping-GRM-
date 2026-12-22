@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import sys
 from typing import Any, Sequence
@@ -276,6 +277,64 @@ def _cmd_sanitize(args: argparse.Namespace) -> int:
     return 0
 
 
+def _paths_alias(path_a: pathlib.Path, path_b: pathlib.Path) -> bool:
+    """Return True if two paths refer to the same file (via path resolution or hard link)."""
+    if os.path.normcase(str(path_a.resolve())) == os.path.normcase(str(path_b.resolve())):
+        return True
+    try:
+        if path_a.exists() and path_b.exists() and os.path.samefile(path_a, path_b):
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def _cmd_render_card(args: argparse.Namespace) -> int:
+    # Lazily import triage_card so existing stdlib-only subcommands stay NumPy-free.
+    selective_dir = pathlib.Path(__file__).resolve().parents[2] / "selective"
+    if str(selective_dir) not in sys.path:
+        sys.path.insert(0, str(selective_dir))
+    try:
+        import triage_card  # noqa: E402
+    except ImportError as exc:
+        sys.stderr.write(f"ERROR: render-card requires numpy and scripts/selective/triage_card.py ({exc})\n")
+        return 2
+
+    in_path = pathlib.Path(args.input)
+    out_json_path: pathlib.Path | None = pathlib.Path(args.out_json) if args.out_json else None
+    out_html_path: pathlib.Path | None = pathlib.Path(args.out_html) if args.out_html else None
+
+    try:
+        if out_json_path is not None and _paths_alias(in_path, out_json_path):
+            raise ValueError("--out-json must not point to the same file as --input")
+        if out_html_path is not None and _paths_alias(in_path, out_html_path):
+            raise ValueError("--out-html must not point to the same file as --input")
+        if out_json_path is not None and out_html_path is not None and _paths_alias(out_json_path, out_html_path):
+            raise ValueError("--out-json and --out-html must resolve to distinct file paths")
+
+        bundle = triage_card.load_triage_bundle(in_path)
+        _, json_text, html_text = triage_card.run_triage_card_pipeline(
+            bundle,
+            reject_input_ids=bool(args.reject_input_ids),
+            title=args.title,
+        )
+        if out_json_path is not None:
+            out_json_path.parent.mkdir(parents=True, exist_ok=True)
+            out_json_path.write_text(json_text, encoding="utf-8")
+        elif out_html_path is None:
+            sys.stdout.write(json_text)
+
+        if out_html_path is not None:
+            out_html_path.parent.mkdir(parents=True, exist_ok=True)
+            out_html_path.write_text(html_text, encoding="utf-8")
+    except (ZeroIdViolationError, ValueError, json.JSONDecodeError, OSError, RecursionError, OverflowError) as exc:
+        err_msg = sanitize_text(str(exc), field_name="sample_id")
+        sys.stderr.write(f"ERROR: {err_msg}\n")
+        return 2
+
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="rawread-triage",
@@ -314,6 +373,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fail with exit code 2 if any forbidden identifier is present.",
     )
     p_sa.set_defaults(func=_cmd_sanitize)
+
+    p_rc = sub.add_parser(
+        "render-card",
+        aliases=["triage-card"],
+        help="Run tabular triage engine and emit strict-sanitized JSON + HTML diagnostic card.",
+    )
+    p_rc.add_argument("--input", required=True, help="Input structured JSON triage bundle.")
+    p_rc.add_argument("--out-json", help="Optional strict-sanitized JSON report output path.")
+    p_rc.add_argument("--out-html", help="Optional self-contained HTML diagnostic card output path.")
+    p_rc.add_argument("--title", help="Optional display title override for HTML diagnostic card.")
+    p_rc.add_argument(
+        "--reject-input-ids",
+        action="store_true",
+        help="Fail with exit code 2 if any forbidden accession or portal ID appears in raw input.",
+    )
+    p_rc.set_defaults(func=_cmd_render_card)
 
     return parser
 

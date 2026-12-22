@@ -37,24 +37,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import sys
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
-
-try:
-    from scipy import linalg as sp_linalg
-except ImportError:
-    sp_linalg = None
-
-try:
-    from scipy import sparse as sp_sparse
-except ImportError:
-    sp_sparse = None
-
-try:
-    from scipy import stats as sp_stats
-except ImportError:
-    sp_stats = None
 
 GP_UQ_SCHEMA = "grm-gp-applicability-uq-v1"
 GP_UQ_ROLE = "applicability_domain_triage_only"
@@ -78,7 +64,12 @@ MatrixLike = Any
 
 
 def _is_sparse_matrix(X: Any) -> bool:
-    """Return True for SciPy sparse matrices/arrays or duck-typed sparse CSR/CSC objects."""
+    """Return True for SciPy sparse matrices/arrays or duck-typed sparse CSR/CSC objects.
+
+    Inspects ``sys.modules`` lazily without importing SciPy so pure-NumPy callers load
+    zero SciPy modules.
+    """
+    sp_sparse = sys.modules.get("scipy.sparse")
     if sp_sparse is not None and sp_sparse.issparse(X):
         return True
     return (
@@ -91,9 +82,7 @@ def _is_sparse_matrix(X: Any) -> bool:
 
 
 def _solve_lower_triangular(L: np.ndarray, B: np.ndarray) -> np.ndarray:
-    """Solve `L X = B` for lower-triangular `L` using SciPy if available, else NumPy."""
-    if sp_linalg is not None:
-        return sp_linalg.solve_triangular(L, B, lower=True, check_finite=False)
+    """Solve `L X = B` for lower-triangular `L` in pure NumPy (zero SciPy imports)."""
     return np.linalg.solve(L, B)
 
 
@@ -173,10 +162,7 @@ def _betainc(a: float, b: float, x: float) -> float:
 
 
 def _spearman_rho_and_pvalue(x: np.ndarray, y: np.ndarray) -> Tuple[float, float]:
-    """Compute Spearman rank correlation and two-sided p-value with pure-NumPy fallback."""
-    if sp_stats is not None:
-        res = sp_stats.spearmanr(x, y)
-        return float(res.statistic), float(res.pvalue)
+    """Compute Spearman rank correlation and two-sided p-value in pure NumPy/stdlib."""
     n = int(x.size)
     rx = _average_ranks(x)
     ry = _average_ranks(y)
@@ -186,10 +172,10 @@ def _spearman_rho_and_pvalue(x: np.ndarray, y: np.ndarray) -> Tuple[float, float
     if denom <= 0.0:
         return 0.0, 1.0
     rho = float(np.clip(float(np.dot(dx, dy)) / denom, -1.0, 1.0))
-    if abs(rho) >= 1.0:
-        return rho, 0.0
     if n <= 2:
         return rho, 1.0
+    if abs(rho) >= 1.0:
+        return rho, 0.0
     df = float(n - 2)
     t_sq = (rho * rho * df) / max(1.0 - rho * rho, 1e-300)
     pval = float(np.clip(_betainc(0.5 * df, 0.5, df / (df + t_sq)), 0.0, 1.0))
@@ -309,23 +295,14 @@ def _cholesky_with_jitter(
     n = gram.shape[0]
     sym = 0.5 * (gram + gram.T)
     diag_idx = np.arange(n)
-    chol_errors: Tuple[type[BaseException], ...] = (
-        (np.linalg.LinAlgError, sp_linalg.LinAlgError)
-        if sp_linalg is not None
-        else (np.linalg.LinAlgError,)
-    )
-
     last_err: Optional[Exception] = None
     for jitter in _JITTER_SCHEDULE:
         work = sym.copy()
         work[diag_idx, diag_idx] += float(base_diag_add) + float(jitter)
         try:
-            if sp_linalg is not None:
-                L = sp_linalg.cholesky(work, lower=True, check_finite=False)
-            else:
-                L = np.linalg.cholesky(work)
+            L = np.linalg.cholesky(work)
             return L, float(jitter)
-        except chol_errors as exc:
+        except np.linalg.LinAlgError as exc:
             last_err = exc
             continue
 
@@ -480,8 +457,11 @@ class MultiKernelGPApplicabilityUQ:
         self._X_ref: Optional[MatrixLike] = None
         self._ref_sq_norms: Optional[np.ndarray] = None
         self._L_exact: Optional[np.ndarray] = None
+        self._L_exact_inv: Optional[np.ndarray] = None
         self._L_m: Optional[np.ndarray] = None
+        self._L_m_inv: Optional[np.ndarray] = None
         self._L_b: Optional[np.ndarray] = None
+        self._L_b_inv: Optional[np.ndarray] = None
 
     def _compute_kernel_diag(self, sq_norms: np.ndarray) -> np.ndarray:
         """Compute combined self-kernel diagonal `k(x, x)` from row squared norms."""
@@ -559,8 +539,11 @@ class MultiKernelGPApplicabilityUQ:
         self.n_train_ = int(n_train)
         self.n_features_ = int(n_features)
         self._L_exact = None
+        self._L_exact_inv = None
         self._L_m = None
+        self._L_m_inv = None
         self._L_b = None
+        self._L_b_inv = None
 
         if n_train <= self.max_exact_n:
             self.approximation_mode_ = "exact"
@@ -584,7 +567,9 @@ class MultiKernelGPApplicabilityUQ:
 
             # Exact GP leave-one-out latent predictive standard deviation on X_train:
             # var_LOO(x_i) = 1 / (C^{-1})_{ii} - (noise_var + jitter).
+            # Cache L^{-1} so predict_sigma uses fast BLAS matmul without re-factorizing L.
             L_inv = _solve_lower_triangular(L, np.eye(n_train, dtype=np.float64))
+            self._L_exact_inv = L_inv
             diag_c_inv = np.sum(L_inv * L_inv, axis=0)
             eff_noise = self.noise_var + float(jitter)
             loo_var = np.maximum(1.0 / np.maximum(diag_c_inv, 1e-30) - eff_noise, 0.0)
@@ -607,6 +592,7 @@ class MultiKernelGPApplicabilityUQ:
                 med_sq_dist=self.rbf_med_sq_dist_,
             )
             L_m, jitter_m = _cholesky_with_jitter(K_mm, base_diag_add=_NYSTROM_BASE_NUGGET)
+            L_m_inv = _solve_lower_triangular(L_m, np.eye(m, dtype=np.float64))
 
             # Chunked FITC accumulation: B = I_m + A diag(1 / lambda) A^T
             B = np.eye(m, dtype=np.float64)
@@ -621,7 +607,7 @@ class MultiKernelGPApplicabilityUQ:
                     sq_y=sq_c,
                     med_sq_dist=self.rbf_med_sq_dist_,
                 )
-                A_c = _solve_lower_triangular(L_m, K_mc)
+                A_c = L_m_inv @ K_mc
                 k_cc = self._compute_kernel_diag(sq_c)
                 q_diag = np.sum(A_c * A_c, axis=0)
                 lam_c = self.noise_var + np.maximum(k_cc - q_diag, 0.0)
@@ -629,10 +615,13 @@ class MultiKernelGPApplicabilityUQ:
                 B += A_scaled @ A_scaled.T
 
             L_b, jitter_b = _cholesky_with_jitter(B, base_diag_add=0.0)
+            L_b_inv = _solve_lower_triangular(L_b, np.eye(m, dtype=np.float64))
             self._X_ref = X_u
             self._ref_sq_norms = sq_u
             self._L_m = L_m
+            self._L_m_inv = L_m_inv
             self._L_b = L_b
+            self._L_b_inv = L_b_inv
             self.jitter_used_ = float(_NYSTROM_BASE_NUGGET + jitter_m + jitter_b)
 
             # Chunked FITC leave-one-out latent sigma_GP on X_train:
@@ -649,11 +638,11 @@ class MultiKernelGPApplicabilityUQ:
                     sq_y=sq_c,
                     med_sq_dist=self.rbf_med_sq_dist_,
                 )
-                A_c = _solve_lower_triangular(L_m, K_mc)
+                A_c = L_m_inv @ K_mc
                 k_cc = self._compute_kernel_diag(sq_c)
                 q_diag = np.sum(A_c * A_c, axis=0)
                 lam_c = self.noise_var + np.maximum(k_cc - q_diag, 0.0)
-                W_c = _solve_lower_triangular(L_b, A_c)
+                W_c = L_b_inv @ A_c
                 w_sq = np.sum(W_c * W_c, axis=0)
                 diag_c_inv = (1.0 / lam_c) * np.maximum(1.0 - w_sq / lam_c, 1e-12)
                 loo_var_c = np.maximum(1.0 / diag_c_inv - self.noise_var, 0.0)
@@ -705,13 +694,13 @@ class MultiKernelGPApplicabilityUQ:
             k_self = self._compute_kernel_diag(sq_b)
 
             if self.approximation_mode_ == "exact":
-                assert self._L_exact is not None
-                V = _solve_lower_triangular(self._L_exact, K_cross)
+                assert self._L_exact_inv is not None
+                V = self._L_exact_inv @ K_cross
                 var_b = np.maximum(k_self - np.sum(V * V, axis=0), 0.0)
             else:
-                assert self._L_m is not None and self._L_b is not None
-                V = _solve_lower_triangular(self._L_m, K_cross)
-                W = _solve_lower_triangular(self._L_b, V)
+                assert self._L_m_inv is not None and self._L_b_inv is not None
+                V = self._L_m_inv @ K_cross
+                W = self._L_b_inv @ V
                 var_b = np.maximum(
                     k_self - np.sum(V * V, axis=0) + np.sum(W * W, axis=0),
                     0.0,
