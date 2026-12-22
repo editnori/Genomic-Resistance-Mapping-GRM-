@@ -635,19 +635,24 @@ class TestBlockT1AggregationHolmAndSanitizer(unittest.TestCase):
         self.assertEqual(ms_b["me"], 0.0)
 
     def test_aggregate_reports_and_strict_sanitizer(self) -> None:
+        test_sha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+        species_panel = ("species_a", "species_b", "species_c", "species_d", "species_e", "species_f", "species_g")
+        expected_ds = tuple(f"{sp}__drug_{idx}" for idx, sp in enumerate(species_panel))
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
             sp_dir = td / "species"
             out_dir = td / "out"
             sp_dir.mkdir()
-            for idx, sp in enumerate(("species_a", "species_b", "species_c", "species_d", "species_e")):
+            for idx, sp in enumerate(species_panel):
                 doc = {
                     "schema": "grm-area4b-block-t1-species-v1",
                     "species": sp,
-                    "n_t1_unique_genomes": 100,
-                    "n_t1_fetched": 100,
-                    "n_t1_dedup_clean_genomes": 95,
-                    "dedup_summary": {"n_screened": 100, "n_clean": 95, "counts_by_class": {"CLEAN": 95, "NEAR_DUP": 5}},
+                    "producer_commit_sha": test_sha,
+                    "evaluation_mode": "synthetic",
+                    "n_t1_unique_genomes": 150,
+                    "n_t1_fetched": 140,
+                    "n_t1_dedup_clean_genomes": 120,
+                    "dedup_summary": {"n_screened": 140, "n_clean": 120, "counts_by_class": {"certified_clean": 120, "excluded_D3_mash_near_dup": 20}},
                     "datasets": [{
                         "dataset": f"{sp}__drug_{idx}",
                         "species": sp,
@@ -656,29 +661,57 @@ class TestBlockT1AggregationHolmAndSanitizer(unittest.TestCase):
                         "n_train": 200,
                         "n_t1_with_i_record_clean": 0,
                         "dedup_clean": {
-                            "n": 95, "n_r": 45, "n_s": 50,
-                            "area4b_full_050": {"balanced_accuracy": 0.90, "vme": 0.08, "me": 0.12, "log_loss": 0.30},
+                            "n": 120, "n_r": 60, "n_s": 60,
+                            "area4b_full_050": {"n": 120, "n_r": 60, "n_s": 60, "balanced_accuracy": 0.90, "vme": 0.10, "me": 0.10, "log_loss": 0.30},
                             "area4b_block1_050": {"balanced_accuracy": 0.85},
-                            "area4b_block12_050": {"balanced_accuracy": 0.88},
-                            "rev14_gbt": {"balanced_accuracy": 0.84, "vme": 0.14, "me": 0.18},
+                            "area4b_block12_050": {"balanced_accuracy": 0.875},
+                            "rev14_gbt": {"n": 120, "n_r": 60, "n_s": 60, "balanced_accuracy": 0.85, "vme": 0.15, "me": 0.15},
                             "known_gene_v1": {"balanced_accuracy": 0.80},
-                            "known_gene_v2": {"balanced_accuracy": 0.82},
-                            "catalog_v2_reclassified_n": 2, "catalog_v2_net_tp_gain": 2, "catalog_v2_net_fp_change": 0,
+                            "known_gene_v2": {"balanced_accuracy": 0.825},
+                            "catalog_v2_reclassified_n": 3, "catalog_v2_net_tp_gain": 3, "catalog_v2_net_fp_change": 0,
                         },
                         "full_unfiltered": {
-                            "n": 100, "n_r": 48, "n_s": 52,
-                            "area4b_full_050": {"balanced_accuracy": 0.90, "vme": 0.08, "me": 0.12, "log_loss": 0.30},
-                            "rev14_gbt": {"balanced_accuracy": 0.84, "vme": 0.14, "me": 0.18},
+                            "n": 140, "n_r": 80, "n_s": 60,
+                            "area4b_full_050": {"balanced_accuracy": 0.90, "vme": 0.10, "me": 0.10, "log_loss": 0.30},
+                            "rev14_gbt": {"balanced_accuracy": 0.85, "vme": 0.15, "me": 0.15},
                         },
-                        "dedup_clean_without_i": {"n": 95},
-                        "dedup_clean_first_look": {"n": 80, "area4b_full_050": {"balanced_accuracy": 0.90}, "rev14_gbt": {"balanced_accuracy": 0.84}},
-                        "dedup_clean_second_look_20261112": {"n": 15, "area4b_full_050": {"balanced_accuracy": 0.89}, "rev14_gbt": {"balanced_accuracy": 0.83}},
+                        "dedup_clean_without_i": {"n": 120},
+                        "dedup_clean_first_look": {"n": 80, "area4b_full_050": {"balanced_accuracy": 0.90}, "rev14_gbt": {"balanced_accuracy": 0.85}},
+                        "dedup_clean_second_look_20261112": {"n": 40, "area4b_full_050": {"balanced_accuracy": 0.90}, "rev14_gbt": {"balanced_accuracy": 0.85}},
                         "clinical_calibration": {
-                            "pi_train": 0.50, "pi_t1": 0.47,
-                            "raw_050": {"ece": 0.12},
-                            "platt_bayes_native_3to1": {"ece": 0.04, "vme": 0.05, "me": 0.15, "ppv": 0.85, "npv": 0.94},
-                            "platt_bayes_native_5to1": {"vme": 0.03},
-                            "conformal_native": {"a10": {"lswc": {"marginal_cov": 0.90, "singleton_rate": 0.82, "abstention_rate": 0.18}, "mondrian": {"cov_r": 0.91, "cov_s": 0.89, "mondrian_abs_gap": 0.02}}},
+                            "pi_train": 0.50, "pi_t1": 0.50,
+                            "primary_p4_ece_source": "platt_050",
+                            "primary_p4_oracle_prevalence_used": False,
+                            "raw_050": {"n": 120, "n_r": 60, "n_s": 60, "ece": 0.12},
+                            "platt_050": {"n": 120, "n_r": 60, "n_s": 60, "ece": 0.04},
+                            "nonconfirmatory_prevalence_shift_diagnostics": {
+                                "confirmatory_holm_endpoint": False,
+                                "oracle_prevalence_used": True,
+                                "platt_bayes_native_3to1": {"ece": 0.04, "vme": 0.05, "me": 0.15, "ppv": 0.85, "npv": 0.94},
+                                "platt_bayes_native_5to1": {"vme": 0.03},
+                            },
+                            "conformal_native": {
+                                "policy": "nonempty_mondrian",
+                                "oracle_prevalence_used": False,
+                                "online_aci_enabled": False,
+                                "by_alpha": {
+                                    "a10": {
+                                        "nonempty_mondrian": {
+                                            "n": 120,
+                                            "mode": "nonempty_mondrian",
+                                            "alpha_r": 0.10,
+                                            "alpha_s": 0.10,
+                                            "coverage": 0.90,
+                                            "cov_r": 55.0 / 60.0,
+                                            "cov_s": 53.0 / 60.0,
+                                            "class_gap": 2.0 / 60.0,
+                                            "singleton_rate": 0.80,
+                                            "abstain_rate": 0.20,
+                                            "empty_rate": 0.0,
+                                        }
+                                    }
+                                },
+                            },
                             "vivli_unpooled_by_program": {},
                         },
                     }],
@@ -686,25 +719,41 @@ class TestBlockT1AggregationHolmAndSanitizer(unittest.TestCase):
                         "dataset": f"{sp}__drug_{idx}",
                         "species": sp,
                         "drug": f"drug_{idx}",
+                        "primary_arm": "plate_clamped_sigma15_clip",
                         "primary_p3_eligible": True,
                         "n_test_mic": 120,
                         "n_test_exact": 80,
+                        "n_paired_mic": 120,
+                        "n_paired_exact": 80,
+                        "n_test_mic_raw": 120,
+                        "breakpoint_r_above": 1,
                         "arms": {
-                            "released": {"interval_nll": 1.80, "ca": 0.82, "ea_exact": 0.72, "ea_all": 0.80, "vme": 0.18},
-                            "plate_clamped_sigma15_clip": {"interval_nll": 1.25, "ca": 0.90, "ea_exact": 0.76, "ea_all": 0.88, "vme": 0.10},
-                            "censoradmet_auglag": {"interval_nll": 1.35, "ca": 0.89, "ea_exact": 0.75, "vme": 0.09},
-                            "aft_amr": {"ca": 0.89},
-                            "amr_plus_k31_resid": {"ca": 0.90},
+                            "released": {"n_mic": 120, "n_exact": 80, "n_ca": 120, "n_nll": 120, "interval_nll": 1.80, "ca": 0.80, "ea_exact": 0.70, "ea_all": 0.80, "vme": 0.20},
+                            "plate_clamped_sigma15_clip": {"n_mic": 120, "n_exact": 80, "n_ca": 120, "n_nll": 120, "interval_nll": 1.25, "ca": 0.90, "ea_exact": 0.75, "ea_all": 0.80, "vme": 0.10},
+                            "censoradmet_auglag": {"n_mic": 120, "n_exact": 80, "n_ca": 120, "n_nll": 120, "interval_nll": 1.35, "ca": 0.85, "ea_exact": 0.75, "vme": 0.15},
+                            "aft_amr": {"n_mic": 120, "n_exact": 80, "n_ca": 120, "n_nll": 120, "ca": 0.85},
+                            "amr_plus_k31_resid": {"n_mic": 120, "n_exact": 80, "n_ca": 120, "n_nll": 120, "ca": 0.90},
                         },
                     }],
                 }
                 (sp_dir / f"{sp}.json").write_text(json.dumps(doc), encoding="utf-8")
 
-            res = agg.aggregate_species_reports(list(sp_dir.glob("*.json")), out_dir, frozen_commit_sha="0" * 40, n_boot=500, seed=42)
+            res = agg.aggregate_species_reports(
+                list(sp_dir.glob("*.json")),
+                out_dir,
+                frozen_commit_sha=test_sha,
+                expected_species=species_panel,
+                expected_binary_datasets=expected_ds,
+                expected_mic_datasets=expected_ds,
+                n_boot=500,
+                seed=42,
+            )
             self.assertTrue(res["holm_primary_dedup_clean"]["P1"]["preregistered_pass"])
             self.assertTrue(res["holm_primary_dedup_clean"]["P2"]["superiority_pass"])
             self.assertTrue(res["holm_primary_dedup_clean"]["P3"]["preregistered_pass"])
             self.assertTrue(res["holm_primary_dedup_clean"]["P4"]["preregistered_pass"])
+            self.assertEqual(res["holm_primary_dedup_clean"]["P4"]["ece_source"], "platt_050")
+            self.assertFalse(res["holm_primary_dedup_clean"]["P4"]["oracle_prevalence_used"])
             self.assertIn(agg.VIVLI_ACKNOWLEDGMENT, (out_dir / "summary.md").read_text(encoding="utf-8"))
 
             # Verify strict sanitizer catches a leaked synthetic BioSample ID!
@@ -728,11 +777,11 @@ class TestBlockT1AggregationHolmAndSanitizer(unittest.TestCase):
 
         # Include ambiguous probabilities at 0.50 where raw legacy Mondrian emits `{}` empty sets
         s_te = np.concatenate([
-            rng.uniform(0.02, 0.15, size=20),
-            np.full(20, 0.50, dtype=np.float64),
-            rng.uniform(0.85, 0.98, size=20),
+            rng.uniform(0.02, 0.15, size=40),
+            np.full(40, 0.50, dtype=np.float64),
+            rng.uniform(0.85, 0.98, size=40),
         ])
-        y_te = np.array([False] * 30 + [True] * 30, dtype=bool)
+        y_te = np.array([False] * 60 + [True] * 60, dtype=bool)
         p_platt = pred.scaler.transform(s_te)
 
         # Confirm the test fixture genuinely triggers legacy empty sets (non-trivial guard test)
@@ -793,28 +842,39 @@ class TestBlockT1AggregationHolmAndSanitizer(unittest.TestCase):
         self.assertEqual(spr._resolve_mic_arms(["released,oof-auglag-b1"]), ("released", "oof-auglag-b1"))
 
         # Verify `aggregate_species_reports` ingests Area 4B-v2 `conformal_native` and `oof_auglag_b1` cleanly
+        self.assertEqual(suite["primary_p4_ece_source"], "platt_050")
+        self.assertFalse(suite["primary_p4_oracle_prevalence_used"])
+        self.assertNotIn("platt_bayes_native_3to1", suite)
+        self.assertTrue(suite["nonconfirmatory_prevalence_shift_diagnostics"]["oracle_prevalence_used"])
+        self.assertFalse(suite["nonconfirmatory_prevalence_shift_diagnostics"]["confirmatory_holm_endpoint"])
+        test_sha = "b2c3d4e5f60718293a4b5c6d7e8f90123456789a"
+        sp_list = ("sp_a", "sp_b", "sp_c", "sp_d", "sp_e", "sp_f", "sp_g")
+        ds_list = tuple(f"{sp}__ceftriaxone" for sp in sp_list)
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
             sp_dir = td / "species"
             out_dir = td / "out"
             sp_dir.mkdir()
-            for idx, sp in enumerate(("sp_a", "sp_b", "sp_c", "sp_d", "sp_e")):
+            for idx, sp in enumerate(sp_list):
                 doc = {
                     "schema": "grm-area4b-block-t1-species-v1",
                     "species": sp,
-                    "n_t1_unique_genomes": 60,
-                    "n_t1_fetched": 60,
-                    "n_t1_dedup_clean_genomes": 60,
-                    "dedup_summary": {"counts_by_class": {"CLEAN": 60}},
+                    "producer_commit_sha": test_sha,
+                    "evaluation_mode": "synthetic",
+                    "n_t1_unique_genomes": 130,
+                    "n_t1_fetched": 125,
+                    "n_t1_dedup_clean_genomes": 120,
+                    "dedup_summary": {"n_screened": 125, "n_clean": 120, "counts_by_class": {"certified_clean": 120, "excluded_D3_mash_near_dup": 5}},
                     "datasets": [{
                         "dataset": f"{sp}__ceftriaxone",
                         "species": sp,
                         "drug": "ceftriaxone",
                         "n_train": 120,
                         "dedup_clean": {
-                            "n": 60, "n_r": 30, "n_s": 30,
-                            "area4b_full_050": {"balanced_accuracy": 0.92, "vme": 0.05, "me": 0.08, "log_loss": 0.25},
-                            "rev14_gbt": {"balanced_accuracy": 0.85, "vme": 0.12, "me": 0.15},
+                            "n": 120, "n_r": 60, "n_s": 60,
+                            "area4b_full_050": suite["raw_050"],
+                            "area4b_platt_050": suite["platt_050"],
+                            "rev14_gbt": {"n": 120, "n_r": 60, "n_s": 60, "balanced_accuracy": 0.85, "vme": 0.15, "me": 0.15},
                         },
                         "clinical_calibration": suite,
                     }],
@@ -822,18 +882,32 @@ class TestBlockT1AggregationHolmAndSanitizer(unittest.TestCase):
                         "dataset": f"{sp}__ceftriaxone",
                         "species": sp,
                         "drug": "ceftriaxone",
+                        "primary_arm": "oof_auglag_b1",
                         "primary_p3_eligible": True,
                         "n_test_mic": 120,
                         "n_test_exact": 80,
+                        "n_paired_mic": 120,
+                        "n_paired_exact": 80,
+                        "n_test_mic_raw": 120,
+                        "breakpoint_r_above": 1,
                         "arms": {
-                            "released": {"interval_nll": 1.85, "ca": 0.81, "ea_exact": 0.72, "ea_all": 0.80, "vme": 0.18},
-                            "plate_clamped_sigma15_clip": {"interval_nll": 1.40, "ca": 0.88, "ea_exact": 0.74, "ea_all": 0.85, "vme": 0.11},
-                            "oof_auglag_b1": {"interval_nll": 1.15, "ca": 0.91, "ea_exact": 0.78, "ea_all": 0.89, "vme": 0.08},
+                            "released": {"n_mic": 120, "n_exact": 80, "n_ca": 120, "n_nll": 120, "interval_nll": 1.85, "ca": 0.80, "ea_exact": 0.70, "ea_all": 0.80, "vme": 0.20},
+                            "plate_clamped_sigma15_clip": {"n_mic": 120, "n_exact": 80, "n_ca": 120, "n_nll": 120, "interval_nll": 1.40, "ca": 0.85, "ea_exact": 0.75, "ea_all": 0.80, "vme": 0.15},
+                            "oof_auglag_b1": {"n_mic": 120, "n_exact": 80, "n_ca": 120, "n_nll": 120, "interval_nll": 1.15, "ca": 0.90, "ea_exact": 0.80, "ea_all": 0.85, "vme": 0.10},
                         },
                     }],
                 }
                 (sp_dir / f"{sp}.json").write_text(json.dumps(doc), encoding="utf-8")
-            agg_res = agg.aggregate_species_reports(list(sp_dir.glob("*.json")), out_dir, frozen_commit_sha="0" * 40, n_boot=200, seed=7)
+            agg_res = agg.aggregate_species_reports(
+                list(sp_dir.glob("*.json")),
+                out_dir,
+                frozen_commit_sha=test_sha,
+                expected_species=sp_list,
+                expected_binary_datasets=ds_list,
+                expected_mic_datasets=ds_list,
+                n_boot=200,
+                seed=7,
+            )
             self.assertTrue(agg_res["holm_primary_dedup_clean"]["P3"]["preregistered_pass"])
             self.assertAlmostEqual(agg_res["holm_primary_dedup_clean"]["P3"]["interval_nll"]["median"], -0.70, places=6)
             self.assertTrue(math.isfinite(agg_res["holm_primary_dedup_clean"]["P4"]["median_lswc_cov_alpha10"]))
@@ -868,7 +942,33 @@ class TestBlockT1AggregationHolmAndSanitizer(unittest.TestCase):
         self.assertIn("locked_analytic_bal_1p5_vs_oof_ba_reference", rep["tradeoff_cards"])
         self.assertFalse(rep["gp_applicability_uq"]["conformal_rescaling_allowed"])
 
-        # Step 8 cache validator must invalidate legacy or mismatched-flag caches.
+        # Step 8 cache validator must invalidate legacy, default-off, or mismatched-flag/provenance caches.
+        prov_body = {
+            "schema": spr.STEP8_CACHE_SCHEMA,
+            "species": "escherichia_coli",
+            "is_sealed_run": False,
+            "flags": {
+                "enable_selective_triage": True,
+                "include_legacy_blocks34": False,
+                "block2_guard_1se": True,
+            },
+            "git_available": True,
+            "git_commit_sha": "c3d4e5f60718293a4b5c6d7e8f90123456789abc",
+            "git_dirty": False,
+            "code_sha256": {"dummy": "1" * 64},
+            "curate_hashes": {"later_records_file_sha256": "2" * 64},
+            "input_files_sha256": {},
+            "train_matrix_sha256": {},
+            "k15_matrix_sha256": {},
+            "scanner_bin_sha256": "3" * 64,
+            "scanner_source_sha256": "4" * 64,
+            "dedup_summary_sha256": "5" * 64,
+            "dedup_clean_gids_sha256": "6" * 64,
+            "datasets_input_sha256": {"escherichia_coli__ciprofloxacin": "7" * 64},
+        }
+        prov_sha = spr._sha256_canonical_json(prov_body)
+        prov = {**prov_body, "manifest_sha256": prov_sha}
+
         legacy_cache = [{"dataset": "escherichia_coli__ciprofloxacin"}]
         self.assertFalse(
             spr._step8_cache_is_valid(
@@ -877,9 +977,12 @@ class TestBlockT1AggregationHolmAndSanitizer(unittest.TestCase):
                 enable_selective_triage=True,
                 include_legacy_blocks34=False,
                 block2_guard_1se=True,
+                expected_provenance=prov,
+                is_sealed_run=False,
+                allow_cache_reuse=True,
             )
         )
-        valid_cache = [{
+        ds_entries = [{
             "dataset": "escherichia_coli__ciprofloxacin",
             "selective_triage": rep,
             "step8_cache_flags": {
@@ -887,7 +990,28 @@ class TestBlockT1AggregationHolmAndSanitizer(unittest.TestCase):
                 "include_legacy_blocks34": False,
                 "block2_guard_1se": True,
             },
+            "step8_provenance_sha256": prov_sha,
         }]
+        valid_cache = {
+            "schema": spr.STEP8_CACHE_SCHEMA,
+            "provenance": prov,
+            "provenance_sha256": prov_sha,
+            "flags": dict(prov_body["flags"]),
+            "datasets_sha256": spr._sha256_canonical_json(ds_entries),
+            "datasets": ds_entries,
+        }
+        # Unconditionally disabled by default (`allow_cache_reuse=False`).
+        self.assertFalse(
+            spr._step8_cache_is_valid(
+                valid_cache,
+                {"escherichia_coli__ciprofloxacin"},
+                enable_selective_triage=True,
+                include_legacy_blocks34=False,
+                block2_guard_1se=True,
+                expected_provenance=prov,
+                is_sealed_run=False,
+            )
+        )
         self.assertTrue(
             spr._step8_cache_is_valid(
                 valid_cache,
@@ -895,6 +1019,9 @@ class TestBlockT1AggregationHolmAndSanitizer(unittest.TestCase):
                 enable_selective_triage=True,
                 include_legacy_blocks34=False,
                 block2_guard_1se=True,
+                expected_provenance=prov,
+                is_sealed_run=False,
+                allow_cache_reuse=True,
             )
         )
         self.assertFalse(
@@ -904,6 +1031,9 @@ class TestBlockT1AggregationHolmAndSanitizer(unittest.TestCase):
                 enable_selective_triage=False,
                 include_legacy_blocks34=False,
                 block2_guard_1se=True,
+                expected_provenance=prov,
+                is_sealed_run=False,
+                allow_cache_reuse=True,
             )
         )
 

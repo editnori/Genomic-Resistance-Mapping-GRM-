@@ -39,8 +39,59 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
-from scipy import sparse
-from scipy.stats import spearmanr
+
+try:
+    from scipy import sparse as _sp_sparse
+    from scipy.stats import spearmanr as _sp_spearmanr
+except ImportError:  # pragma: no cover
+    _sp_sparse = None
+    _sp_spearmanr = None
+
+
+def _is_sparse_matrix(obj: Any) -> bool:
+    if _sp_sparse is not None and _sp_sparse.issparse(obj):
+        return True
+    return (
+        hasattr(obj, "data")
+        and hasattr(obj, "indices")
+        and hasattr(obj, "indptr")
+        and hasattr(obj, "shape")
+        and hasattr(obj, "ndim")
+        and not isinstance(obj, np.ndarray)
+    )
+
+
+def _average_ranks_1d(values: np.ndarray) -> np.ndarray:
+    """Compute average tie ranks in pure NumPy (exact match to `scipy.stats.rankdata`)."""
+    arr = np.asarray(values, dtype=np.float64).ravel()
+    n = arr.shape[0]
+    order = np.argsort(arr, kind="mergesort")
+    sorted_vals = arr[order]
+    ranks = np.empty(n, dtype=np.float64)
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and sorted_vals[j] == sorted_vals[i]:
+            j += 1
+        avg_rank = 0.5 * (i + j - 1) + 1.0
+        ranks[order[i:j]] = avg_rank
+        i = j
+    return ranks
+
+
+def _spearman_rho(x: np.ndarray, y: np.ndarray) -> float:
+    """Compute Spearman rank correlation statistic using SciPy when installed, else exact pure NumPy."""
+    if _sp_spearmanr is not None:
+        rho_res = _sp_spearmanr(x, y)
+        return float(rho_res.statistic) if hasattr(rho_res, "statistic") else float(rho_res[0])
+    rx = _average_ranks_1d(x)
+    ry = _average_ranks_1d(y)
+    dx = rx - float(np.mean(rx))
+    dy = ry - float(np.mean(ry))
+    denom = float(np.sqrt(np.sum(dx * dx) * np.sum(dy * dy)))
+    if not math.isfinite(denom) or denom <= 0.0:
+        return float("nan")
+    return float(np.clip(np.sum(dx * dy) / denom, -1.0, 1.0))
 
 GATE_SCHEMA = "grm-data-hygiene-gate-v1"
 VALID_CENSOR_ENCODINGS: frozenset[str] = frozenset({"Exact", "AtMost", "Above"})
@@ -193,7 +244,7 @@ def _count_non_finite_features(X: Any) -> Tuple[int, Optional[int]]:
     if isinstance(X, Mapping):
         blocks = list(X.values())
     elif isinstance(X, (list, tuple)) and len(X) > 0 and (
-        isinstance(X[0], np.ndarray) or sparse.issparse(X[0])
+        isinstance(X[0], np.ndarray) or _is_sparse_matrix(X[0])
     ):
         blocks = list(X)
     else:
@@ -202,7 +253,7 @@ def _count_non_finite_features(X: Any) -> Tuple[int, Optional[int]]:
     total_bad = 0
     n_rows: Optional[int] = None
     for blk in blocks:
-        if sparse.issparse(blk):
+        if _is_sparse_matrix(blk):
             if blk.ndim != 2:
                 raise ValueError(f"Feature matrix block must be 2D, got ndim={blk.ndim}")
             rows = int(blk.shape[0])
@@ -702,8 +753,7 @@ def _check_study_shift_aumcd(
         n_evaluated_studies += 1
 
         if not target_is_constant:
-            rho_res = spearmanr(in_study.astype(np.float64), y_fin)
-            rho_val = float(rho_res.statistic) if hasattr(rho_res, "statistic") else float(rho_res[0])
+            rho_val = _spearman_rho(in_study.astype(np.float64), y_fin)
             if math.isfinite(rho_val):
                 abs_rho = abs(rho_val)
                 max_abs_rho = max(max_abs_rho, abs_rho)
@@ -964,10 +1014,12 @@ def run_data_hygiene_gate(
     min_study_size: int = 3,
     min_fold_class_support: int = 1,
     min_fold_exact_support: int = 1,
+    require_non_empty: bool = False,
 ) -> HygieneReport:
     """Run the 7-assertion S03 pre-ingestion and boundary-spike data hygiene gate.
 
     Returns a deterministic :class:`HygieneReport` with zero sample/project/accession IDs.
+    When `require_non_empty=True`, fails closed with `ValueError` if zero rows are provided.
     """
     t0 = time.perf_counter()
 
@@ -1004,6 +1056,9 @@ def run_data_hygiene_gate(
         ],
         x_rows=x_rows,
     )
+
+    if require_non_empty and n_rows == 0:
+        raise ValueError("Data hygiene gate requires at least 1 observation row (got 0)")
 
     if cohort_labels is not None:
         cohorts = [str(c) for c in cohort_labels]

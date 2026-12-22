@@ -41,8 +41,106 @@ for _p in (SCRIPT_DIR, SELECTIVE_DIR):
 
 import aggregate_t1 as agg  # noqa: E402
 import curate_t1 as cur  # noqa: E402
+import data_hygiene_gate as dhg  # noqa: E402
 import eval_guardrails as eg  # noqa: E402
 import features_t1 as feat  # noqa: E402
+
+REPO_ROOT = SCRIPT_DIR.parent.parent
+STEP8_CACHE_SCHEMA = "grm-block-t1-step8-cache-v2"
+
+# Exact repo-relative code and rule-table dependencies consumed by Step 8 workers
+# (including transitive imports from `features_t1.py`, `eval_guardrails.py`, `compare.py`, `features.py`).
+# Note: `feature_admission_gate.py` and `mic_clinical_prob.py` are not invoked by Step 8.
+STEP8_CODE_DEPS: Tuple[str, ...] = (
+    "scripts/block-t1/aggregate_t1.py",
+    "scripts/block-t1/curate_t1.py",
+    "scripts/block-t1/data_hygiene_gate.py",
+    "scripts/block-t1/features_t1.py",
+    "scripts/block-t1/species_runner.py",
+    "scripts/mechanism/amr_rule.py",
+    "scripts/mechanism/drug_rules.tsv",
+    "scripts/point-mutations/compare.py",
+    "scripts/point-mutations/exposure_audit.py",
+    "scripts/point-mutations/features.py",
+    "scripts/regulatory/reg7c_strict.py",
+    "scripts/selective/calibration.py",
+    "scripts/selective/eval_guardrails.py",
+    "scripts/selective/gp_applicability_uq.py",
+    "scripts/selective/prob_combiner.py",
+)
+
+# Exact `src/dedup.rs::Disposition` serde enum names (1-to-1 parity).
+VALID_DEDUP_DISPOSITIONS: frozenset[str] = frozenset({
+    "certified_clean",
+    "excluded_C4_ref_metadata",
+    "excluded_EXACT_ASSEMBLY",
+    "excluded_EXACT_KSET",
+    "excluded_D3_mash_near_dup",
+    "excluded_D4_within_batch_dup",
+    "excluded_UNRESOLVED_OVERLAP",
+})
+
+# Exact `src/learn/micplan.rs::Arm::accepts_program_tables()` set.
+MIC_ARMS_ACCEPTING_PROGRAM_TABLES: frozenset[str] = frozenset({
+    "aft-amr",
+    "linear-aft-amr",
+    "amr-plus-k31-resid",
+    "tobit-amr",
+    "tobit-re",
+    "plate-clamped-sigma15-clip",
+    "censoradmet-auglag",
+    "oof-auglag-b1",
+    "oof-auglag-ens-b1",
+})
+
+# Subset of arms scored and reported by `_run_native_rust_mic_t1`.
+SUPPORTED_BLOCK_T1_MIC_ARMS: frozenset[str] = frozenset({
+    "released",
+    "aft-amr",
+    "amr-plus-k31-resid",
+    "plate-clamped-sigma15-clip",
+    "censoradmet-auglag",
+    "oof-auglag-b1",
+})
+
+
+def _reject_duplicate_json_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError("Duplicate JSON key detected")
+        out[k] = v
+    return out
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant is forbidden: {token!r}")
+
+
+def _parse_strict_json_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError("Non-finite JSON float overflow is forbidden")
+    return val
+
+
+def _json_loads_strict(text: str) -> Any:
+    return json.loads(
+        text,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_strict_json_float,
+    )
+
+
+def _sha256_canonical_json(obj: Any) -> str:
+    payload = json.dumps(
+        agg._json_safe(obj),
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 # AMRFinderPlus `--organism` flag per species slug (exact C3 parity).
 AMRFINDER_ORGANISM: Dict[str, str] = {
@@ -237,9 +335,15 @@ int main(int argc, char** argv) {
 
 
 def compile_kmer_scanner(work_dir: Path) -> Path:
-    """Compile the bit-exact `KmerSpace::mix` C++ FASTA scanner once per run."""
+    """Compile the bit-exact `KmerSpace::mix` C++ FASTA scanner once per run (source-hash verified)."""
     bin_path = work_dir / "kscan"
-    if bin_path.exists():
+    src_sha_path = work_dir / "kscan.source.sha256"
+    want_src_sha = hashlib.sha256(_CPP_KMER_SCANNER.encode("utf-8")).hexdigest()
+    if (
+        bin_path.is_file()
+        and src_sha_path.is_file()
+        and src_sha_path.read_text(encoding="utf-8").strip() == want_src_sha
+    ):
         return bin_path
     src_path = work_dir / "kscan.cpp"
     src_path.write_text(_CPP_KMER_SCANNER, encoding="utf-8")
@@ -247,6 +351,7 @@ def compile_kmer_scanner(work_dir: Path) -> Path:
         ["g++", "-O3", "-std=c++17", "-pthread", str(src_path), "-lz", "-o", str(bin_path)],
         check=True,
     )
+    src_sha_path.write_text(want_src_sha + "\n", encoding="utf-8")
     return bin_path
 
 
@@ -486,11 +591,18 @@ def evaluate_clinical_calibration_suite(
     return {
         "pi_train": pi_train,
         "pi_t1": pi_t1,
+        "primary_p4_ece_source": "platt_050",
+        "primary_p4_oracle_prevalence_used": False,
         "raw_050": raw_050,
         "platt_050": platt_050,
-        "platt_bayes_native_3to1": bayes_native_3to1,
-        "platt_bayes_native_5to1": bayes_native_5to1,
         "conformal_native": conformal_native,
+        "nonconfirmatory_prevalence_shift_diagnostics": {
+            "confirmatory_holm_endpoint": False,
+            "oracle_prevalence_used": True,
+            "pi_t1_oracle": pi_t1,
+            "platt_bayes_native_3to1": bayes_native_3to1,
+            "platt_bayes_native_5to1": bayes_native_5to1,
+        },
         "canonical_grid": canonical_grid,
         "vivli_unpooled_by_program": vivli_by_program,
     }
@@ -669,7 +781,7 @@ def _eval_one_dataset_worker(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     def _eval_subset(mask: np.ndarray) -> Dict[str, Any]:
         if int(mask.sum()) == 0:
-            return {"n": 0}
+            return {"n": 0, "n_r": 0, "n_s": 0}
         ym = y_te[mask]
         out_s: Dict[str, Any] = {
             "n": int(mask.sum()),
@@ -691,14 +803,21 @@ def _eval_one_dataset_worker(payload: Dict[str, Any]) -> Dict[str, Any]:
                 out_s[f"rev14_{lrn}"] = agg.binary_metrics(ym, vec[mask], threshold=0.50)
         return out_s
 
-    cal_clean = evaluate_clinical_calibration_suite(
-        y_te[clean_mask],
-        fit_full.test_probs_raw[clean_mask],
-        fit_full.test_probs_platt[clean_mask],
-        fit_full.conformal,
-        fit_full.pi_train,
-        ds_id,
-        vivli_priors,
+    n_clean_tot = int(clean_mask.sum())
+    n_clean_r = int(y_te[clean_mask].sum()) if n_clean_tot > 0 else 0
+    n_clean_s = n_clean_tot - n_clean_r
+    cal_clean = (
+        evaluate_clinical_calibration_suite(
+            y_te[clean_mask],
+            fit_full.test_probs_raw[clean_mask],
+            fit_full.test_probs_platt[clean_mask],
+            fit_full.conformal,
+            fit_full.pi_train,
+            ds_id,
+            vivli_priors,
+        )
+        if (n_clean_r > 0 and n_clean_s > 0)
+        else {}
     )
 
     selective_triage_clean: Optional[Dict[str, Any]] = None
@@ -749,6 +868,15 @@ def _eval_one_dataset_worker(payload: Dict[str, Any]) -> Dict[str, Any]:
         "n_t1_with_i_record_clean": int(np.sum(clean_mask & (~no_i_mask))),
         "n_t1_first_look_clean": int(np.sum(clean_mask & first_look_mask)),
         "n_t1_second_look_20261112_clean": int(np.sum(clean_mask & second_look_mask)),
+        "excluded_reason": (
+            "zero_dedup_clean"
+            if int(clean_mask.sum()) == 0
+            else (
+                "single_class_cohort"
+                if (int(y_te[clean_mask].sum()) == 0 or int((~y_te[clean_mask]).sum()) == 0)
+                else None
+            )
+        ),
         "block_names": list(fit_full.block_names),
         "candidate_block_names": list(fit_full.candidate_block_names),
         "block_widths": list(fit_full.block_widths),
@@ -770,6 +898,202 @@ def _eval_one_dataset_worker(payload: Dict[str, Any]) -> Dict[str, Any]:
     return out_ds
 
 
+def _build_zero_dedup_clean_dataset_entry(
+    *,
+    ds_id: str,
+    species: str,
+    tr_samples: Sequence[Tuple[str, bool]],
+    t1_pairs_all: Sequence[Any],
+) -> Dict[str, Any]:
+    """Build an explicit zero-count exclusion record so zero-clean datasets never vanish from manifests."""
+    drug_slug = ds_id.split("__", 1)[1] if "__" in ds_id else ds_id
+    empty_slice = {"n": 0, "n_r": 0, "n_s": 0}
+    return {
+        "dataset": ds_id,
+        "species": species,
+        "drug": drug_slug,
+        "single_study_caveat": ds_id in cur.SINGLE_STUDY_CAVEAT_DATASETS,
+        "n_train": len(tr_samples),
+        "n_train_r": int(sum(1 for _, is_r in tr_samples if is_r)),
+        "n_t1_fetched": len(t1_pairs_all),
+        "n_t1_dedup_clean": 0,
+        "n_t1_with_i_record_clean": 0,
+        "n_t1_first_look_clean": 0,
+        "n_t1_second_look_20261112_clean": 0,
+        "excluded_reason": "zero_dedup_clean",
+        "dedup_clean": dict(empty_slice),
+        "full_unfiltered": dict(empty_slice),
+        "dedup_clean_without_i": dict(empty_slice),
+        "dedup_clean_first_look": dict(empty_slice),
+        "dedup_clean_second_look_20261112": dict(empty_slice),
+        "clinical_calibration": {},
+    }
+
+
+def _compute_step8_code_sha256(repo_root: Path = REPO_ROOT) -> Dict[str, str]:
+    """Hash every pinned Step-8 code and rule-table dependency fail-closed."""
+    out: Dict[str, str] = {}
+    for rel in STEP8_CODE_DEPS:
+        path = repo_root / rel
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing required Step-8 code dependency: {rel}")
+        out[rel] = cur.sha256_file(path)
+    return out
+
+
+def _resolve_repo_git_provenance(
+    repo_root: Path = REPO_ROOT,
+    *,
+    explicit_commit_sha: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Inspect git HEAD and dirty status; cross-check `explicit_commit_sha` if provided."""
+    pinned_sha: Optional[str] = None
+    if explicit_commit_sha is not None:
+        pinned_sha = agg.validate_commit_sha(explicit_commit_sha)
+
+    git_available = False
+    head_sha: Optional[str] = None
+    git_dirty = True
+    try:
+        p_head = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        p_stat = subprocess.run(
+            ["git", "-C", str(repo_root), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if p_head.returncode == 0 and p_stat.returncode == 0:
+            raw_head = p_head.stdout.strip()
+            if agg.is_valid_commit_sha(raw_head):
+                git_available = True
+                head_sha = raw_head
+                git_dirty = bool(p_stat.stdout.strip())
+    except OSError:
+        git_available = False
+
+    if pinned_sha is not None and git_available and head_sha != pinned_sha:
+        raise ValueError(
+            f"Explicit --frozen-commit-sha ({pinned_sha}) does not match git HEAD ({head_sha})"
+        )
+
+    return {
+        "git_available": git_available,
+        "git_commit_sha": pinned_sha or head_sha,
+        "git_head_sha": head_sha,
+        "git_dirty": git_dirty,
+    }
+
+
+def _hash_matrix_dir(matrix_dir: Path) -> Dict[str, str]:
+    """Hash all consumed metadata and binary files in a GRM matrix directory fail-closed."""
+    required_files = ("matrix.json", "patterns.bin", "kmer_offsets.bin", "kmers.bin")
+    out: Dict[str, str] = {}
+    for fname in required_files:
+        fp = matrix_dir / fname
+        if not fp.is_file():
+            raise FileNotFoundError(f"Missing required matrix file for provenance: {fp}")
+        out[fname] = cur.sha256_file(fp)
+    return out
+
+
+def build_step8_cache_provenance(
+    *,
+    species: str,
+    is_sealed_run: bool,
+    step8_flags: Dict[str, bool],
+    curate_hashes: Dict[str, str],
+    input_file_paths: Dict[str, Optional[Path]],
+    train_matrix_dir: Path,
+    k15_matrix_dir: Path,
+    scanner_bin: Path,
+    dedup_summary: Dict[str, Any],
+    dedup_clean_gids: Set[str],
+    ds_payloads: Sequence[Dict[str, Any]],
+    git_provenance: Dict[str, Any],
+    code_sha256: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Build a zero-ID immutable SHA-256 provenance manifest binding all Step-8 inputs, binaries, and code."""
+    code_hashes = code_sha256 if code_sha256 is not None else _compute_step8_code_sha256()
+    file_hashes: Dict[str, Optional[str]] = {}
+    for key, maybe_path in sorted(input_file_paths.items()):
+        if maybe_path is None:
+            file_hashes[key] = None
+        else:
+            p = Path(maybe_path)
+            if not p.is_file():
+                raise FileNotFoundError(f"Missing Step-8 provenance input {key!r}: {p}")
+            file_hashes[key] = cur.sha256_file(p)
+
+    if not scanner_bin.is_file():
+        raise FileNotFoundError(f"Missing compiled k-mer scanner binary for provenance: {scanner_bin}")
+
+    # Hash per-dataset inputs including T1 FASTA contents without storing any raw genome IDs.
+    fasta_sha_cache: Dict[str, str] = {}
+    datasets_input_sha256: Dict[str, str] = {}
+    for pl in sorted(ds_payloads, key=lambda x: str(x["ds_id"])):
+        ds_id = str(pl["ds_id"])
+        t1_fdir = Path(pl["t1_fasta_dir"])
+        te_fasta_digests: List[Tuple[str, Optional[str]]] = []
+        for row in pl["t1_pairs_all"]:
+            gid = str(row[0])
+            fpath = t1_fdir / f"{gid}.fna.gz"
+            fkey = str(fpath)
+            if fkey not in fasta_sha_cache:
+                fasta_sha_cache[fkey] = cur.sha256_file(fpath) if fpath.is_file() else ""
+            te_fasta_digests.append((gid, fasta_sha_cache[fkey] or None))
+        datasets_input_sha256[ds_id] = _sha256_canonical_json({
+            "ds_id": ds_id,
+            "tr_samples": pl["tr_samples"],
+            "t1_pairs_all": pl["t1_pairs_all"],
+            "train_lineage_of": pl["train_lineage_of"],
+            "amr_slice": pl["amr_slice"],
+            "rev14_ds": pl["rev14_ds"],
+            "vivli_priors": pl["vivli_priors"],
+            "te_fastas": te_fasta_digests,
+        })
+
+    prov_body: Dict[str, Any] = {
+        "schema": STEP8_CACHE_SCHEMA,
+        "species": str(species),
+        "is_sealed_run": bool(is_sealed_run),
+        "flags": {
+            "enable_selective_triage": bool(step8_flags["enable_selective_triage"]),
+            "include_legacy_blocks34": bool(step8_flags["include_legacy_blocks34"]),
+            "block2_guard_1se": bool(step8_flags["block2_guard_1se"]),
+        },
+        "git_available": bool(git_provenance.get("git_available", False)),
+        "git_commit_sha": git_provenance.get("git_commit_sha"),
+        "git_dirty": bool(git_provenance.get("git_dirty", True)),
+        "code_sha256": dict(sorted(code_hashes.items())),
+        "curate_hashes": dict(sorted(curate_hashes.items())),
+        "input_files_sha256": file_hashes,
+        "train_matrix_sha256": _hash_matrix_dir(train_matrix_dir),
+        "k15_matrix_sha256": _hash_matrix_dir(k15_matrix_dir),
+        "scanner_bin_sha256": cur.sha256_file(scanner_bin),
+        "scanner_source_sha256": hashlib.sha256(_CPP_KMER_SCANNER.encode("utf-8")).hexdigest(),
+        "dedup_summary_sha256": _sha256_canonical_json(dedup_summary),
+        "dedup_clean_gids_sha256": _sha256_canonical_json(sorted(dedup_clean_gids)),
+        "datasets_input_sha256": datasets_input_sha256,
+    }
+    manifest_sha = _sha256_canonical_json(prov_body)
+    return {**prov_body, "manifest_sha256": manifest_sha}
+
+
+def _provenance_digest_matches(prov: Any) -> bool:
+    if not isinstance(prov, dict):
+        return False
+    claimed = prov.get("manifest_sha256")
+    if not isinstance(claimed, str) or len(claimed) != 64:
+        return False
+    body = {k: v for k, v in prov.items() if k != "manifest_sha256"}
+    return _sha256_canonical_json(body) == claimed
+
+
 def _step8_cache_is_valid(
     cached: Any,
     want_ids: Set[str],
@@ -777,26 +1101,198 @@ def _step8_cache_is_valid(
     enable_selective_triage: bool,
     include_legacy_blocks34: bool,
     block2_guard_1se: bool,
+    expected_provenance: Optional[Dict[str, Any]] = None,
+    is_sealed_run: bool = True,
+    allow_cache_reuse: bool = False,
 ) -> bool:
-    """Validate that cached Step 8 dataset outputs match the requested dataset IDs and run flags."""
-    if not isinstance(cached, list) or not cached:
+    """Validate provenance-bound Step-8 cache envelope fail-closed.
+
+    Cache reuse is unconditionally forbidden during sealed runs (`is_sealed_run=True`)
+    and disabled by default (`allow_cache_reuse=False`) during non-sealed runs.
+    Even when explicitly opted in for a non-sealed run, requires v2 envelope, exact
+    SHA-256 provenance match, clean verified 40-hex git commit provenance, dataset
+    payload integrity (`datasets_sha256`), and exact 1-to-1 dataset coverage.
+    """
+    if is_sealed_run or not allow_cache_reuse:
         return False
-    if not all(isinstance(r, dict) for r in cached):
+    if not _provenance_digest_matches(expected_provenance):
         return False
-    cached_ids = {r.get("dataset") for r in cached}
+    assert isinstance(expected_provenance, dict)
+
+    # Reject unknown git state or unverified commit provenance on any cache reuse;
+    # additionally forbid dirty working trees.
+    if expected_provenance.get("git_available") is not True:
+        return False
+    if expected_provenance.get("git_dirty") is not False:
+        return False
+    if not agg.is_valid_commit_sha(expected_provenance.get("git_commit_sha")):
+        return False
+    if bool(expected_provenance.get("is_sealed_run")) != bool(is_sealed_run):
+        return False
+
+    if not isinstance(cached, dict):
+        return False
+    if cached.get("schema") != STEP8_CACHE_SCHEMA:
+        return False
+    cached_prov = cached.get("provenance")
+    if not _provenance_digest_matches(cached_prov):
+        return False
+    expected_sha = expected_provenance["manifest_sha256"]
+    if cached_prov != expected_provenance or cached.get("provenance_sha256") != expected_sha:
+        return False
+
+    datasets = cached.get("datasets")
+    if not isinstance(datasets, list) or not datasets:
+        return False
+    if not all(isinstance(r, dict) for r in datasets):
+        return False
+    if len(datasets) != len(want_ids):
+        return False
+    cached_ids = {r.get("dataset") for r in datasets}
     if cached_ids != want_ids:
         return False
-    for r in cached:
+
+    expected_ds_sha = cached.get("datasets_sha256")
+    if not isinstance(expected_ds_sha, str) or _sha256_canonical_json(datasets) != expected_ds_sha:
+        return False
+
+    want_flags = {
+        "enable_selective_triage": bool(enable_selective_triage),
+        "include_legacy_blocks34": bool(include_legacy_blocks34),
+        "block2_guard_1se": bool(block2_guard_1se),
+    }
+    if cached.get("flags") != want_flags:
+        return False
+    for r in datasets:
         has_triage = r.get("selective_triage") is not None
         if bool(enable_selective_triage) != has_triage:
             return False
-        if r.get("step8_cache_flags") != {
-            "enable_selective_triage": bool(enable_selective_triage),
-            "include_legacy_blocks34": bool(include_legacy_blocks34),
-            "block2_guard_1se": bool(block2_guard_1se),
-        }:
+        if r.get("step8_cache_flags") != want_flags:
+            return False
+        if r.get("step8_provenance_sha256") != expected_sha:
             return False
     return True
+
+
+def _normalize_precut_censor_code(raw: Any) -> str:
+    """Normalize known Rust/Python MIC censor spellings while preserving unknown tokens for hygiene rejection."""
+    s = str(raw).strip()
+    low = s.lower()
+    if low == "exact":
+        return "Exact"
+    if low in ("atmost", "at_most", "left"):
+        return "AtMost"
+    if low in ("above", "right"):
+        return "Above"
+    return s
+
+
+def _run_pre_unseal_data_hygiene_gate(
+    raw_binary_obs: Sequence[Tuple[str, str, Any]],
+    raw_mic_obs: Sequence[Tuple[str, str, Any, Any, Optional[Any]]],
+    *,
+    forbidden_ids: Sequence[str] = (),
+    strict_edge_spike: bool = False,
+) -> Dict[str, Any]:
+    """Execute S03 `data_hygiene_gate.run_data_hygiene_gate()` strictly pre-unseal on pre-cut training data.
+
+    Raises `RuntimeError` fail-closed before any sealed Block T1 file is read if any blocking assertion
+    fails or if required binary training observations are empty. Emits zero sample/project/accession IDs.
+    """
+    if not raw_binary_obs:
+        raise RuntimeError(
+            "Pre-unseal data hygiene gate failed: 0 pre-cut training binary observations loaded"
+        )
+
+    bin_cohorts = [str(ds_id) for ds_id, _, _ in raw_binary_obs]
+    bin_keys = [(str(ds_id), str(gid)) for ds_id, gid, _ in raw_binary_obs]
+    bin_labels_raw = [lbl for _, _, lbl in raw_binary_obs]
+    try:
+        bin_report = dhg.run_data_hygiene_gate(
+            y_binary=bin_labels_raw,
+            cohort_labels=bin_cohorts,
+            observation_keys=bin_keys,
+            require_non_empty=True,
+        )
+    except ValueError:
+        raise RuntimeError(
+            "Pre-unseal binary data hygiene validation error (malformed label or array shape)"
+        ) from None
+
+    dhg.assert_zero_id_hygiene(bin_report, forbidden_ids=forbidden_ids)
+
+    mic_report: Optional[dhg.HygieneReport] = None
+    if raw_mic_obs:
+        mic_cohorts = [str(ds_id) for ds_id, _, _, _, _ in raw_mic_obs]
+        mic_keys = [(str(ds_id), str(gid)) for ds_id, gid, _, _, _ in raw_mic_obs]
+        mic_censors = [_normalize_precut_censor_code(c) for _, _, _, c, _ in raw_mic_obs]
+        mic_y_quant: List[float] = []
+        mic_concs: List[float] = []
+        for idx, (_, _, raw_log2, _, _) in enumerate(raw_mic_obs):
+            if isinstance(raw_log2, bool):
+                raise RuntimeError(
+                    f"Pre-unseal MIC data hygiene failed: boolean log2 MIC at row index {idx}"
+                )
+            try:
+                lv = float(raw_log2)
+            except (TypeError, ValueError):
+                raise RuntimeError(
+                    f"Pre-unseal MIC data hygiene failed: non-numeric log2 MIC at row index {idx}"
+                ) from None
+            mic_y_quant.append(lv)
+            mic_concs.append(math.pow(2.0, lv) if (math.isfinite(lv) and -50.0 <= lv <= 50.0) else float("nan"))
+
+        has_all_bin = all(b is not None for _, _, _, _, b in raw_mic_obs)
+        mic_y_bin = [b for _, _, _, _, b in raw_mic_obs] if has_all_bin else None
+        try:
+            mic_report = dhg.run_data_hygiene_gate(
+                y_quant=mic_y_quant,
+                y_binary=mic_y_bin,
+                censor=mic_censors,
+                concentrations=mic_concs,
+                cohort_labels=mic_cohorts,
+                observation_keys=mic_keys,
+                values_are_log2=True,
+                warn_only_edge_spike=not strict_edge_spike,
+                require_non_empty=True,
+            )
+        except ValueError:
+            raise RuntimeError(
+                "Pre-unseal MIC data hygiene validation error (malformed target, censor, or array shape)"
+            ) from None
+        dhg.assert_zero_id_hygiene(mic_report, forbidden_ids=forbidden_ids)
+
+    def _summarize_report(rep: dhg.HygieneReport) -> Dict[str, Any]:
+        evaluated = [a.name for a in rep.assertions if a.metrics.get("evaluated") is not False]
+        skipped = [a.name for a in rep.assertions if a.metrics.get("evaluated") is False]
+        failed = [a.name for a in rep.assertions if not a.passed]
+        return {
+            **rep.to_dict(),
+            "evaluated_assertions": evaluated,
+            "skipped_assertions": skipped,
+            "failed_assertions": failed,
+        }
+
+    bin_dict = _summarize_report(bin_report)
+    mic_dict = _summarize_report(mic_report) if mic_report is not None else None
+    overall_passed = bool(bin_report.passed and (mic_report is None or mic_report.passed))
+
+    summary = {
+        "schema": dhg.GATE_SCHEMA,
+        "executed_pre_unseal": True,
+        "passed": overall_passed,
+        "binary": bin_dict,
+        "mic": mic_dict,
+    }
+    dhg.assert_zero_id_hygiene(summary, forbidden_ids=forbidden_ids)
+    if not overall_passed:
+        bad_bin = bin_dict["failed_assertions"]
+        bad_mic = mic_dict["failed_assertions"] if mic_dict is not None else []
+        raise RuntimeError(
+            f"Pre-unseal data hygiene gate failed before sealed unseal "
+            f"(binary_failed={bad_bin}, mic_failed={bad_mic})"
+        )
+    return summary
 
 
 def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
@@ -808,6 +1304,31 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     work_dir.mkdir(parents=True, exist_ok=True)
     train_amr_dir = Path(args.train_amr_dir) if args.train_amr_dir else (work_dir / "train_tb_amr")
     grm_bin = Path(args.grm_bin)
+    is_sealed_run = not bool(getattr(args, "allow_synthetic_hashes", False))
+    evaluation_mode = "sealed" if is_sealed_run else "synthetic"
+    allow_step8_cache = bool(getattr(args, "allow_step8_cache", False))
+    if is_sealed_run and allow_step8_cache:
+        raise ValueError(
+            "Step-8 cache reuse (--allow-step8-cache) is unconditionally forbidden during sealed runs"
+        )
+
+    git_prov = _resolve_repo_git_provenance(
+        REPO_ROOT,
+        explicit_commit_sha=getattr(args, "frozen_commit_sha", None),
+    )
+    producer_commit_sha = git_prov.get("git_commit_sha")
+    if is_sealed_run:
+        if not git_prov.get("git_available") or git_prov.get("git_dirty"):
+            raise RuntimeError(
+                "Sealed run requires a clean git checkout with a verified 40-hex HEAD commit SHA"
+            )
+        producer_commit_sha = agg.validate_commit_sha(producer_commit_sha)
+    else:
+        if not agg.is_valid_commit_sha(producer_commit_sha):
+            raise RuntimeError(
+                "Unable to resolve a valid 40-hex producer_commit_sha; pass --frozen-commit-sha"
+            )
+        producer_commit_sha = agg.validate_commit_sha(producer_commit_sha)
 
     # 1. Load pre-cut corpus metadata (strictly pre-cut!)
     drug_names_path = refit_root / "curated" / "drug_names.json"
@@ -821,59 +1342,199 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     train_matrix_dir = refit_root / "species" / species / "matrix"
     train_struct_path = refit_root / "species" / species / "structure.json"
 
-    drug_map = cur.load_drug_map(drug_names_path)
-    ds_doc = json.loads(datasets_path.read_text(encoding="utf-8"))
+    try:
+        drug_map = cur.load_drug_map(drug_names_path)
+    except ValueError:
+        raise RuntimeError(
+            "Pre-unseal data hygiene gate failed: malformed or duplicate-key JSON in curated/drug_names.json"
+        ) from None
+    try:
+        ds_doc = _json_loads_strict(datasets_path.read_text(encoding="utf-8"))
+    except ValueError:
+        raise RuntimeError(
+            "Pre-unseal data hygiene gate failed: malformed or duplicate-key JSON in curated/datasets.json"
+        ) from None
     ds_entries = ds_doc.get("datasets", ds_doc) if isinstance(ds_doc, dict) else ds_doc
     sp_datasets = sorted(
         d["id"] for d in ds_entries if isinstance(d, dict) and d.get("id", "").startswith(f"{species}__")
     )
     eligible_set = set(sp_datasets)
 
+    def _require_clean_precut_id(raw_id: Any, *, source_desc: str) -> str:
+        """Enforce identical strict genome_id validation (no whitespace padding) across pre-cut sources."""
+        if not isinstance(raw_id, str) or not raw_id or raw_id != raw_id.strip() or any(ch.isspace() for ch in raw_id):
+            raise RuntimeError(
+                f"Pre-unseal data hygiene gate failed: malformed or whitespace-padded genome_id in {source_desc}"
+            )
+        return raw_id
+
     # Collect pre-cut species selected genomes (covers BOTH non-M and M-set datasets!)
     selected_genomes_file = refit_root / "species" / species / "genomes.txt"
     selected_gids: Set[str] = set()
     if selected_genomes_file.exists():
-        for line in selected_genomes_file.read_text(encoding="utf-8").splitlines():
-            g = line.strip()
-            if g:
-                selected_gids.add(g)
+        for g_idx, raw_line in enumerate(selected_genomes_file.read_text(encoding="utf-8").splitlines(), start=1):
+            if raw_line == "":
+                continue
+            selected_gids.add(_require_clean_precut_id(raw_line, source_desc=f"genomes.txt line {g_idx}"))
+
+    def _parse_precut_sample_label(sample: Dict[str, Any], *, ds_name: str, row_idx: int) -> bool:
+        """Strictly parse and reconcile pre-cut report sample binary labels (`src/analysis.rs:139`)."""
+        if not isinstance(sample, dict):
+            raise RuntimeError(
+                f"Pre-unseal data hygiene gate failed: malformed sample object in {ds_name} at row index {row_idx}"
+            )
+        res_bool: Optional[bool] = None
+        lbl_bool: Optional[bool] = None
+        if "resistant" in sample:
+            val = sample["resistant"]
+            if type(val) is not bool:
+                raise RuntimeError(
+                    f"Pre-unseal data hygiene gate failed: non-boolean 'resistant' field "
+                    f"(type={type(val).__name__}) in {ds_name} at row index {row_idx}"
+                )
+            res_bool = val
+        if "label" in sample and sample["label"] is not None:
+            lbl = sample["label"]
+            if not isinstance(lbl, str):
+                raise RuntimeError(
+                    f"Pre-unseal data hygiene gate failed: non-string 'label' field "
+                    f"(type={type(lbl).__name__}) in {ds_name} at row index {row_idx}"
+                )
+            norm = lbl.strip().upper()
+            if norm == "R":
+                lbl_bool = True
+            elif norm == "S":
+                lbl_bool = False
+            else:
+                raise RuntimeError(
+                    f"Pre-unseal data hygiene gate failed: invalid categorical 'label' in {ds_name} at row index {row_idx}"
+                )
+        if res_bool is not None and lbl_bool is not None and res_bool != lbl_bool:
+            raise RuntimeError(
+                f"Pre-unseal data hygiene gate failed: contradictory 'resistant' and 'label' fields "
+                f"in {ds_name} at row index {row_idx}"
+            )
+        if res_bool is not None:
+            return res_bool
+        if lbl_bool is not None:
+            return lbl_bool
+        raise RuntimeError(
+            f"Pre-unseal data hygiene gate failed: missing 'resistant'/'label' field in {ds_name} at row index {row_idx}"
+        )
 
     release_gids: Set[str] = set(selected_gids)
     train_samples_by_ds: Dict[str, List[Tuple[str, bool]]] = {}
+    raw_train_binary_obs: List[Tuple[str, str, bool]] = []
     for rep_path in sorted(train_results_dir.glob(f"{species}__*.json")):
-        rep = json.loads(rep_path.read_text(encoding="utf-8"))
+        try:
+            rep = _json_loads_strict(rep_path.read_text(encoding="utf-8"))
+        except ValueError:
+            raise RuntimeError(
+                f"Pre-unseal data hygiene gate failed: malformed or duplicate-key JSON in results/{rep_path.name}"
+            ) from None
+        if not isinstance(rep, dict):
+            raise RuntimeError(
+                f"Pre-unseal data hygiene gate failed: non-object JSON in results/{rep_path.name}"
+            )
         ds_id = rep.get("id") or rep.get("dataset") or rep_path.stem
         slist = []
-        for s in rep.get("samples", []):
-            gid = str(s["id"])
+        for s_idx, s in enumerate(rep.get("samples", [])):
+            if not isinstance(s, dict) or "id" not in s:
+                raise RuntimeError(
+                    f"Pre-unseal data hygiene gate failed: missing sample id in {ds_id} at row index {s_idx}"
+                )
+            gid = _require_clean_precut_id(s["id"], source_desc=f"results/{rep_path.name} sample index {s_idx}")
             release_gids.add(gid)
-            if "resistant" in s:
-                is_res = bool(s["resistant"])
-            else:
-                is_res = str(s.get("label", "")).upper() == "R"
+            is_res = _parse_precut_sample_label(s, ds_name=ds_id, row_idx=s_idx)
             slist.append((gid, is_res))
+            raw_train_binary_obs.append((ds_id, gid, is_res))
         train_samples_by_ds[ds_id] = slist
 
-    # Also populate any dataset missing from `results/` (e.g. M-set datasets) from `curated/phenotypes.jsonl`
-    # restricted to `selected_gids` (exact parity with `src/analysis.rs::cohort` reported R/S labels).
+    # Also validate and ingest pre-cut labels from `curated/phenotypes.jsonl` across ALL eligible
+    # datasets (reconciling cross-source conflicts against `results/*.json`, and populating any
+    # dataset absent from `results/` such as M-set datasets with exact parity to `src/analysis.rs::cohort`).
     pheno_samples_by_ds: Dict[str, List[Tuple[str, bool]]] = collections.defaultdict(list)
-    if pheno_path.exists() and selected_gids:
+    if pheno_path.exists() and release_gids:
         with cur.open_jsonl(pheno_path) as fh:
-            for line in fh:
+            for p_line_num, line in enumerate(fh, start=1):
                 if not line.strip():
                     continue
-                row = json.loads(line)
-                gid = cur.value_text(row.get("genome_id"))
-                if not gid or gid not in selected_gids:
+                try:
+                    row = _json_loads_strict(line)
+                except ValueError:
+                    raise RuntimeError(
+                        f"Pre-unseal data hygiene gate failed: malformed or duplicate-key JSON "
+                        f"in phenotypes.jsonl line {p_line_num}"
+                    ) from None
+                if not isinstance(row, dict):
+                    raise RuntimeError(
+                        f"Pre-unseal data hygiene gate failed: non-object JSON in phenotypes.jsonl line {p_line_num}"
+                    )
+                raw_gid = row.get("genome_id")
+                gid = _require_clean_precut_id(raw_gid, source_desc=f"phenotypes.jsonl line {p_line_num}")
+                if gid not in release_gids:
                     continue
                 drug = cur.slug(cur.value_text(row.get("antibiotic")) or cur.value_text(row.get("drug")) or "")
                 ds_id = f"{species}__{drug}"
                 if ds_id not in eligible_set:
                     continue
-                rep_call = (cur.value_text(row.get("reported")) or "").upper()
-                if rep_call in ("R", "S"):
-                    pheno_samples_by_ds[ds_id].append((gid, rep_call == "R"))
-    for ds_id, slist in pheno_samples_by_ds.items():
+
+                explicit_calls: List[bool] = []
+                rep_bool: Optional[bool] = None
+                rep_raw = row.get("reported")
+                if rep_raw is not None:
+                    if not isinstance(rep_raw, str):
+                        raise RuntimeError(
+                            f"Pre-unseal data hygiene gate failed: non-string 'reported' field "
+                            f"(type={type(rep_raw).__name__}) in phenotypes.jsonl line {p_line_num}"
+                        )
+                    rep_call = rep_raw.strip().upper()
+                    if rep_call in ("R", "S"):
+                        rep_bool = (rep_call == "R")
+                        explicit_calls.append(rep_bool)
+                    elif rep_call not in ("", "I"):
+                        raise RuntimeError(
+                            f"Pre-unseal data hygiene gate failed: unrecognized 'reported' value in phenotypes.jsonl line {p_line_num}"
+                        )
+
+                lbl_raw = row.get("label")
+                if lbl_raw is not None:
+                    if not isinstance(lbl_raw, str):
+                        raise RuntimeError(
+                            f"Pre-unseal data hygiene gate failed: non-string 'label' field "
+                            f"(type={type(lbl_raw).__name__}) in phenotypes.jsonl line {p_line_num}"
+                        )
+                    lbl_call = lbl_raw.strip().upper()
+                    if lbl_call in ("R", "S"):
+                        explicit_calls.append(lbl_call == "R")
+                    elif lbl_call not in ("", "I"):
+                        raise RuntimeError(
+                            f"Pre-unseal data hygiene gate failed: unrecognized 'label' value in phenotypes.jsonl line {p_line_num}"
+                        )
+
+                if "resistant" in row and row["resistant"] is not None:
+                    r_val = row["resistant"]
+                    if type(r_val) is not bool:
+                        raise RuntimeError(
+                            f"Pre-unseal data hygiene gate failed: non-boolean 'resistant' field "
+                            f"(type={type(r_val).__name__}) in phenotypes.jsonl line {p_line_num}"
+                        )
+                    explicit_calls.append(r_val)
+
+                if len(set(explicit_calls)) > 1:
+                    raise RuntimeError(
+                        f"Pre-unseal data hygiene gate failed: contradictory binary label fields "
+                        f"in phenotypes.jsonl line {p_line_num}"
+                    )
+
+                if explicit_calls:
+                    resolved_bin = explicit_calls[0]
+                    # Always feed into hygiene gate so conflicts against `results/*.json` fail closed!
+                    raw_train_binary_obs.append((ds_id, gid, resolved_bin))
+                    if rep_bool is not None and gid in selected_gids:
+                        pheno_samples_by_ds[ds_id].append((gid, rep_bool))
+
+    for ds_id, slist in sorted(pheno_samples_by_ds.items()):
         if ds_id not in train_samples_by_ds:
             # Deterministic order matching species matrix order
             seen_g: Set[str] = set()
@@ -886,62 +1547,208 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
 
     # Map pre-cut BioSamples per dataset
     gid_to_bs: Dict[str, str] = {}
+    train_forbidden_ids: Set[str] = set(release_gids)
     train_lengths: List[int] = []
     if train_genomes_path.exists():
         with cur.open_jsonl(train_genomes_path) as fh:
-            for line in fh:
+            for g_line_num, line in enumerate(fh, start=1):
                 if not line.strip():
                     continue
-                row = json.loads(line)
-                gid = cur.value_text(row.get("genome_id"))
+                try:
+                    row = _json_loads_strict(line)
+                except ValueError:
+                    raise RuntimeError(
+                        f"Pre-unseal data hygiene gate failed: malformed or duplicate-key JSON "
+                        f"in genomes.jsonl line {g_line_num}"
+                    ) from None
+                if not isinstance(row, dict):
+                    raise RuntimeError(
+                        f"Pre-unseal data hygiene gate failed: non-object JSON in genomes.jsonl line {g_line_num}"
+                    )
+                gid = _require_clean_precut_id(row.get("genome_id"), source_desc=f"genomes.jsonl line {g_line_num}")
                 if gid in release_gids:
                     bs = (cur.value_text(row.get("biosample_accession")) or "").upper()
                     if bs:
                         gid_to_bs[gid] = bs
+                        train_forbidden_ids.add(bs)
+                    bp_acc = cur.value_text(row.get("bioproject_accession"))
+                    if bp_acc:
+                        train_forbidden_ids.add(bp_acc)
+                    asm_acc = cur.value_text(row.get("assembly_accession"))
+                    if asm_acc:
+                        train_forbidden_ids.add(asm_acc)
                     gl = row.get("genome_length")
-                    if isinstance(gl, (int, float)) and gl > 0:
+                    if isinstance(gl, (int, float)) and not isinstance(gl, bool) and gl > 0:
                         train_lengths.append(int(gl))
     release_bs_by_ds: Dict[str, Set[str]] = {}
     for ds_id, slist in train_samples_by_ds.items():
         release_bs_by_ds[ds_id] = {gid_to_bs[g] for g, _ in slist if g in gid_to_bs}
 
     # Load pre-cut lineage clusters (strictly train-only: `src/species.rs::Structure`)
-    struct_doc = json.loads(train_struct_path.read_text(encoding="utf-8"))
+    try:
+        struct_doc = _json_loads_strict(train_struct_path.read_text(encoding="utf-8"))
+    except ValueError:
+        raise RuntimeError(
+            "Pre-unseal data hygiene gate failed: malformed or duplicate-key JSON in structure.json"
+        ) from None
+    if not isinstance(struct_doc, dict):
+        raise RuntimeError(
+            "Pre-unseal data hygiene gate failed: non-object JSON in structure.json"
+        )
     train_lineage_of: Dict[str, int] = {}
-    s_genomes = struct_doc.get("genomes", [])
-    s_labels = struct_doc.get("lineages", {}).get("labels", []) if isinstance(struct_doc.get("lineages"), dict) else []
-    if s_genomes and len(s_genomes) == len(s_labels):
-        for gid, cl in zip(s_genomes, s_labels):
-            train_lineage_of[str(gid)] = int(cl)
-    elif isinstance(struct_doc.get("clusters"), list):
-        for cl_id, members in enumerate(struct_doc["clusters"]):
-            if isinstance(members, list):
-                for gid in members:
-                    train_lineage_of[str(gid)] = cl_id
+    has_genomes_rep = ("genomes" in struct_doc) or ("lineages" in struct_doc)
+    has_clusters_rep = "clusters" in struct_doc
+    if not has_genomes_rep and not has_clusters_rep:
+        raise RuntimeError(
+            "Pre-unseal data hygiene gate failed: structure.json missing genomes/lineages and clusters"
+        )
+    if has_genomes_rep:
+        s_genomes = struct_doc.get("genomes")
+        lin_obj = struct_doc.get("lineages")
+        s_labels = lin_obj.get("labels") if isinstance(lin_obj, dict) else None
+        if (
+            not isinstance(s_genomes, list)
+            or not s_genomes
+            or not isinstance(s_labels, list)
+            or len(s_genomes) != len(s_labels)
+        ):
+            raise RuntimeError(
+                "Pre-unseal data hygiene gate failed: malformed or mismatched genomes/lineages.labels in structure.json"
+            )
+        for s_idx, (gid_raw, cl) in enumerate(zip(s_genomes, s_labels)):
+            gid = _require_clean_precut_id(gid_raw, source_desc=f"structure.json genomes[{s_idx}]")
+            if type(cl) is not int or not (0 <= cl <= 0xFFFFFFFF):
+                raise RuntimeError(
+                    f"Pre-unseal data hygiene gate failed: lineage label out of u32 range or non-integer at structure.json index {s_idx}"
+                )
+            if gid in train_lineage_of:
+                raise RuntimeError(
+                    f"Pre-unseal data hygiene gate failed: duplicate genome entry in structure.json at index {s_idx}"
+                )
+            train_lineage_of[gid] = cl
+    if has_clusters_rep:
+        clusters_obj = struct_doc.get("clusters")
+        if not isinstance(clusters_obj, list) or not clusters_obj:
+            raise RuntimeError(
+                "Pre-unseal data hygiene gate failed: malformed or empty clusters in structure.json"
+            )
+        cluster_lineage_of: Dict[str, int] = {}
+        for cl_id, members in enumerate(clusters_obj):
+            if not isinstance(members, list) or not members:
+                raise RuntimeError(
+                    f"Pre-unseal data hygiene gate failed: malformed cluster entry at structure.json clusters[{cl_id}]"
+                )
+            for m_idx, gid_raw in enumerate(members):
+                gid = _require_clean_precut_id(gid_raw, source_desc=f"structure.json clusters[{cl_id}][{m_idx}]")
+                if gid in cluster_lineage_of:
+                    raise RuntimeError(
+                        f"Pre-unseal data hygiene gate failed: duplicate genome assignment in structure.json clusters[{cl_id}][{m_idx}]"
+                    )
+                cluster_lineage_of[gid] = cl_id
+        if has_genomes_rep:
+            if set(cluster_lineage_of) != set(train_lineage_of):
+                raise RuntimeError(
+                    "Pre-unseal data hygiene gate failed: structure.json genomes and clusters disagree on member set"
+                )
+            # Verify cluster partition agrees with lineages.labels up to bijection.
+            cl_to_lbl: Dict[int, int] = {}
+            lbl_to_cl: Dict[int, int] = {}
+            for gid, cl_id in cluster_lineage_of.items():
+                lbl = train_lineage_of[gid]
+                if (cl_id in cl_to_lbl and cl_to_lbl[cl_id] != lbl) or (lbl in lbl_to_cl and lbl_to_cl[lbl] != cl_id):
+                    raise RuntimeError(
+                        "Pre-unseal data hygiene gate failed: structure.json lineages.labels and clusters disagree on partition"
+                    )
+                cl_to_lbl[cl_id] = lbl
+                lbl_to_cl[lbl] = cl_id
+        else:
+            train_lineage_of = cluster_lineage_of
 
-    # Load pre-cut MICs from phenotypes.jsonl
+    required_train_gids = set(release_gids)
+    missing_lineage_n = len(required_train_gids - set(train_lineage_of))
+    if missing_lineage_n > 0:
+        raise RuntimeError(
+            f"Pre-unseal data hygiene gate failed: structure.json missing lineage assignment "
+            f"for {missing_lineage_n} pre-cut training genome(s)"
+        )
+
+    # Load pre-cut MICs from phenotypes.jsonl (preserve raw censor strings for pre-unseal hygiene gate!)
     train_mic_by_ds: Dict[str, Dict[str, Tuple[int, str]]] = collections.defaultdict(dict)
+    raw_train_mic_obs: List[Tuple[str, str, Any, Any, Optional[bool]]] = []
     if pheno_path.exists():
         with cur.open_jsonl(pheno_path) as fh:
-            for line in fh:
+            for m_line_num, line in enumerate(fh, start=1):
                 if not line.strip():
                     continue
-                row = json.loads(line)
-                gid = cur.value_text(row.get("genome_id"))
-                if not gid or gid not in release_gids:
+                try:
+                    row = _json_loads_strict(line)
+                except ValueError:
+                    raise RuntimeError(
+                        f"Pre-unseal data hygiene gate failed: malformed or duplicate-key JSON "
+                        f"in phenotypes.jsonl line {m_line_num}"
+                    ) from None
+                raw_gid = row.get("genome_id")
+                gid = _require_clean_precut_id(raw_gid, source_desc=f"phenotypes.jsonl line {m_line_num}")
+                if gid not in release_gids:
                     continue
                 drug = cur.slug(cur.value_text(row.get("antibiotic")) or cur.value_text(row.get("drug")) or "")
                 ds_id = f"{species}__{drug}"
                 if ds_id not in eligible_set:
                     continue
-                mic_obj = row.get("mic")
-                if isinstance(mic_obj, dict) and mic_obj.get("log2") is not None:
-                    c_raw = str(mic_obj.get("censor", "Exact")).lower()
-                    c_norm = "exact" if c_raw == "exact" else ("left" if c_raw in ("atmost", "at_most", "left") else "right")
-                    train_mic_by_ds[ds_id][gid] = (int(mic_obj["log2"]), c_norm)
+                if "mic" in row and row["mic"] is not None:
+                    mic_obj = row["mic"]
+                    if not isinstance(mic_obj, dict):
+                        raise RuntimeError(
+                            f"Pre-unseal data hygiene gate failed: non-object 'mic' field "
+                            f"(type={type(mic_obj).__name__}) in phenotypes.jsonl line {m_line_num}"
+                        )
+                    if "log2" not in mic_obj or mic_obj["log2"] is None:
+                        raise RuntimeError(
+                            f"Pre-unseal data hygiene gate failed: missing 'mic.log2' in phenotypes.jsonl line {m_line_num}"
+                        )
+                    raw_log2 = mic_obj["log2"]
+                    if type(raw_log2) is not int:
+                        raise RuntimeError(
+                            f"Pre-unseal data hygiene gate failed: non-integer 'mic.log2' "
+                            f"(type={type(raw_log2).__name__}) in phenotypes.jsonl line {m_line_num}"
+                        )
+                    if "censor" not in mic_obj or mic_obj["censor"] is None:
+                        raise RuntimeError(
+                            f"Pre-unseal data hygiene gate failed: missing 'mic.censor' in phenotypes.jsonl line {m_line_num}"
+                        )
+                    c_raw = mic_obj["censor"]
+                    if not isinstance(c_raw, str):
+                        raise RuntimeError(
+                            f"Pre-unseal data hygiene gate failed: non-string 'mic.censor' "
+                            f"(type={type(c_raw).__name__}) in phenotypes.jsonl line {m_line_num}"
+                        )
+                    rep_call = (cur.value_text(row.get("reported")) or "").upper()
+                    y_bin_opt = (rep_call == "R") if rep_call in ("R", "S") else None
+                    raw_train_mic_obs.append((ds_id, gid, raw_log2, c_raw, y_bin_opt))
+                    c_norm_gate = _normalize_precut_censor_code(c_raw)
+                    if c_norm_gate == "Exact":
+                        c_norm = "exact"
+                    elif c_norm_gate == "AtMost":
+                        c_norm = "left"
+                    elif c_norm_gate == "Above":
+                        c_norm = "right"
+                    else:
+                        continue
+                    train_mic_by_ds[ds_id][gid] = (raw_log2, c_norm)
+
+    # 1b. Pre-unseal S03 data hygiene gate strictly on pre-cut training corpus BEFORE reading any sealed byte.
+    pre_unseal_hygiene = _run_pre_unseal_data_hygiene_gate(
+        raw_train_binary_obs,
+        raw_train_mic_obs,
+        forbidden_ids=sorted(train_forbidden_ids),
+        strict_edge_spike=bool(getattr(args, "strict_hygiene_edge_spike", False)),
+    )
 
     # 2. Curate sealed Block T1 records (SHA-256 verified before reading!)
-    outside_gids = cur.load_outside_study_genomes(Path(args.outside_study_candidates) if args.outside_study_candidates else None)
+    outside_gids, outside_study_meta = cur.load_outside_study_genomes_with_metadata(
+        Path(args.outside_study_candidates) if args.outside_study_candidates else None,
+        schema=str(getattr(args, "outside_study_schema", "auto")),
+    )
     pairs, curate_audit = cur.curate_later_records(
         Path(args.later_records),
         Path(args.later_genomes) if args.later_genomes else None,
@@ -952,6 +1759,7 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         outside_gids,
         allow_synthetic_hashes=args.allow_synthetic_hashes,
     )
+    curate_audit["outside_study_metadata"] = outside_study_meta
 
     scorable_ds = curate_audit["scorable_ge25_datasets"]
     pairs_by_ds: Dict[str, List[cur.CuratedPair]] = collections.defaultdict(list)
@@ -1074,11 +1882,25 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     # 8. Fit & Score Area 4B Binary (`block_l2_full` + Ablations + Wave 8D Calibration) per scorable dataset
     # Parallelized across datasets (bit-for-bit deterministic; avoids single-threaded BLAS bottleneck).
     ds_payloads: List[Dict[str, Any]] = []
+    zero_clean_entries: List[Dict[str, Any]] = []
     for ds_id in scorable_ds:
         tr_samples = train_samples_by_ds.get(ds_id, [])
         t1_pairs_all = [p for p in pairs_by_ds[ds_id] if p.genome_id in fetched_ok]
         t1_pairs_clean = [p for p in t1_pairs_all if p.genome_id in dedup_clean_gids]
-        if not tr_samples or not t1_pairs_clean:
+        if not tr_samples:
+            raise RuntimeError(
+                f"Scorable dataset {ds_id!r} has 0 pre-cut training samples; "
+                "refusing to silently drop manifest dataset"
+            )
+        if not t1_pairs_clean:
+            zero_clean_entries.append(
+                _build_zero_dedup_clean_dataset_entry(
+                    ds_id=ds_id,
+                    species=species,
+                    tr_samples=tr_samples,
+                    t1_pairs_all=t1_pairs_all,
+                )
+            )
             continue
         tr_gids = [g for g, _ in tr_samples]
         te_gids = [p.genome_id for p in t1_pairs_all]
@@ -1119,9 +1941,42 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         "include_legacy_blocks34": step8_include_legacy,
         "block2_guard_1se": step8_block2_guard,
     }
+    step8_provenance = build_step8_cache_provenance(
+        species=species,
+        is_sealed_run=is_sealed_run,
+        step8_flags=step8_flags,
+        curate_hashes=curate_audit["hashes"],
+        input_file_paths={
+            "grm_bin": grm_bin,
+            "drug_names": drug_names_path,
+            "datasets": datasets_path,
+            "phenotypes": pheno_path if pheno_path.is_file() else None,
+            "train_genomes": train_genomes_path if train_genomes_path.is_file() else None,
+            "train_structure": train_struct_path,
+            "dedup_thresholds": Path(args.dedup_thresholds),
+            "outside_study_candidates": Path(args.outside_study_candidates) if args.outside_study_candidates else None,
+            "vivli_priors_tsv": Path(args.vivli_priors_tsv) if args.vivli_priors_tsv else None,
+        },
+        train_matrix_dir=train_matrix_dir,
+        k15_matrix_dir=k15_matrix_dir,
+        scanner_bin=scanner_bin,
+        dedup_summary=dedup_summary,
+        dedup_clean_gids=dedup_clean_gids,
+        ds_payloads=ds_payloads,
+        git_provenance=git_prov,
+    )
+    step8_provenance_sha256 = step8_provenance["manifest_sha256"]
+
+    # Step-8 cache reuse is unconditionally forbidden during sealed runs and disabled by default otherwise.
+    # Check both guards BEFORE opening or reading `step8_datasets_cache.json`.
     step8_cache_path = work_dir / "step8_datasets_cache.json"
-    if step8_cache_path.exists() and step8_cache_path.stat().st_size > 100:
-        cached = json.loads(step8_cache_path.read_text(encoding="utf-8"))
+    dataset_results: List[Dict[str, Any]] = []
+    step8_cache_reused = False
+    if (not is_sealed_run) and allow_step8_cache and step8_cache_path.is_file() and step8_cache_path.stat().st_size > 100:
+        try:
+            cached = _json_loads_strict(step8_cache_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            cached = None
         want_ids = {pl["ds_id"] for pl in ds_payloads}
         if _step8_cache_is_valid(
             cached,
@@ -1129,14 +1984,14 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             enable_selective_triage=step8_enable_triage,
             include_legacy_blocks34=step8_include_legacy,
             block2_guard_1se=step8_block2_guard,
+            expected_provenance=step8_provenance,
+            is_sealed_run=is_sealed_run,
+            allow_cache_reuse=allow_step8_cache,
         ):
-            dataset_results = cached
-        else:
-            dataset_results = []
-    else:
-        dataset_results = []
+            dataset_results = list(cached["datasets"])
+            step8_cache_reused = True
 
-    if not dataset_results:
+    if not dataset_results and ds_payloads:
         if ds_workers <= 1 or len(ds_payloads) <= 1:
             dataset_results = [_eval_one_dataset_worker(pl) for pl in ds_payloads]
         else:
@@ -1146,7 +2001,30 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             dataset_results.sort(key=lambda r: ds_order.get(r["dataset"], 0))
         for rec in dataset_results:
             rec["step8_cache_flags"] = dict(step8_flags)
-        step8_cache_path.write_text(json.dumps(dataset_results, indent=2, sort_keys=True), encoding="utf-8")
+            rec["step8_provenance_sha256"] = step8_provenance_sha256
+        safe_datasets = agg._json_safe(dataset_results)
+        cache_envelope = {
+            "schema": STEP8_CACHE_SCHEMA,
+            "provenance": step8_provenance,
+            "provenance_sha256": step8_provenance_sha256,
+            "flags": dict(step8_flags),
+            "datasets_sha256": _sha256_canonical_json(safe_datasets),
+            "datasets": safe_datasets,
+        }
+        step8_cache_path.write_text(
+            json.dumps(cache_envelope, indent=2, sort_keys=True, allow_nan=False),
+            encoding="utf-8",
+        )
+
+    if zero_clean_entries:
+        ds_order_all = {ds_id: idx for idx, ds_id in enumerate(scorable_ds)}
+        for rec in zero_clean_entries:
+            rec["step8_cache_flags"] = dict(step8_flags)
+            rec["step8_provenance_sha256"] = step8_provenance_sha256
+        dataset_results = sorted(
+            list(dataset_results) + list(zero_clean_entries),
+            key=lambda r: ds_order_all.get(r["dataset"], 0),
+        )
 
     # 9. Quantitative MIC Evaluation (`P3`) via Native Audited Rust `grm learn --exp-mic --fold-file`
     mic_arms_raw = getattr(args, "mic_arms", None)
@@ -1174,9 +2052,16 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         mic_arms=mic_arms_list,
     )
 
-    out_doc = {
+    out_doc = agg._json_safe({
         "schema": "grm-area4b-block-t1-species-v1",
         "species": species,
+        "producer_commit_sha": producer_commit_sha,
+        "evaluation_mode": evaluation_mode,
+        "step8_flags": dict(step8_flags),
+        "step8_provenance_sha256": step8_provenance_sha256,
+        "step8_cache_reused": step8_cache_reused,
+        "pre_unseal_data_hygiene": pre_unseal_hygiene,
+        "outside_study_metadata": outside_study_meta,
         "elapsed_sec": int(round(time.time() - t0)),
         "curate_audit": curate_audit,
         "dedup_summary": dedup_summary,
@@ -1186,12 +2071,153 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         "datasets": dataset_results,
         "mic_datasets": mic_results,
         "vivli_acknowledgment": agg.VIVLI_ACKNOWLEDGMENT,
-    }
+    })
     out_path = Path(args.out_json)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(out_doc, indent=2, sort_keys=True), encoding="utf-8")
+    out_path.write_text(
+        json.dumps(out_doc, indent=2, sort_keys=True, allow_nan=False),
+        encoding="utf-8",
+    )
     agg.sanitize_files_strict([out_path])
     return out_doc
+
+
+def validate_dedup_index_manifest(idx_dir: Path) -> Dict[str, Any]:
+    """Validate `grm dedup index` `<idx_dir>/manifest.json` fail-closed against `src/dedup.rs::IndexManifest`."""
+    manifest_p = idx_dir / "manifest.json"
+    if not manifest_p.is_file():
+        raise FileNotFoundError(
+            f"grm dedup index did not write required manifest.json under {idx_dir}"
+        )
+    try:
+        m_doc = _json_loads_strict(manifest_p.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, ValueError):
+        raise ValueError("Malformed dedup index manifest.json (invalid JSON or duplicate key)") from None
+    if not isinstance(m_doc, dict):
+        raise ValueError("Dedup index manifest.json must be a JSON object")
+    counts = m_doc.get("counts")
+    if not isinstance(counts, dict) or "records" not in counts:
+        raise ValueError(
+            "Dedup index manifest.json missing required counts.records field "
+            "(expected src/dedup.rs::IndexManifest schema)"
+        )
+    rec_cnt = counts["records"]
+    if type(rec_cnt) is not int or rec_cnt <= 0:
+        raise ValueError(
+            f"Dedup index manifest.json counts.records must be a positive integer "
+            f"(got type={type(rec_cnt).__name__})"
+        )
+    idx_sha = m_doc.get("index_sha256")
+    if not isinstance(idx_sha, str) or not idx_sha.strip():
+        raise ValueError("Dedup index manifest.json missing non-empty index_sha256")
+    return m_doc
+
+
+def parse_dedup_decisions(
+    screen_dir: Path,
+    expected_query_ids: Sequence[str],
+) -> Tuple[Set[str], Dict[str, Any]]:
+    """Parse `<screen_dir>/decisions.jsonl` fail-closed with exact 1-to-1 query-ID coverage.
+
+    Zero-ID hygiene: exception messages emit line numbers and aggregate counts only,
+    never raw genome identifiers.
+    """
+    expected_set: Set[str] = set()
+    for raw_gid in expected_query_ids:
+        if not isinstance(raw_gid, str) or not raw_gid or raw_gid != raw_gid.strip() or any(ch.isspace() for ch in raw_gid):
+            raise ValueError("expected_query_ids contains empty, non-string, or whitespace-padded identifier")
+        if raw_gid in expected_set:
+            raise ValueError("expected_query_ids contains duplicate identifier")
+        expected_set.add(raw_gid)
+
+    verdicts_path = screen_dir / "decisions.jsonl"
+    if not verdicts_path.is_file():
+        raise FileNotFoundError(
+            f"grm dedup screen did not write required decisions.jsonl under {screen_dir}"
+        )
+
+    counts: Dict[str, int] = collections.Counter()
+    clean_gids: Set[str] = set()
+    seen_gids: Set[str] = set()
+
+    with open(verdicts_path, "rt", encoding="utf-8") as vf:
+        for line_num, raw_line in enumerate(vf, start=1):
+            if not raw_line.strip():
+                continue
+            try:
+                row = _json_loads_strict(raw_line)
+            except (json.JSONDecodeError, ValueError):
+                raise ValueError(
+                    f"Malformed JSON or duplicate key in decisions.jsonl at line {line_num}"
+                ) from None
+            if not isinstance(row, dict):
+                raise ValueError(
+                    f"decisions.jsonl line {line_num} must be a JSON object"
+                )
+
+            gid_val = row.get("genome_id")
+            if (
+                not isinstance(gid_val, str)
+                or not gid_val
+                or gid_val != gid_val.strip()
+                or any(ch.isspace() for ch in gid_val)
+            ):
+                raise ValueError(
+                    f"decisions.jsonl line {line_num} missing valid non-padded string 'genome_id'"
+                )
+            gid = gid_val
+            if gid in seen_gids:
+                raise ValueError(
+                    f"decisions.jsonl line {line_num} contains duplicate genome_id record"
+                )
+
+            if "disposition" not in row:
+                raise ValueError(
+                    f"decisions.jsonl line {line_num} missing required 'disposition' field"
+                )
+            disp = row["disposition"]
+            if not isinstance(disp, str) or disp not in VALID_DEDUP_DISPOSITIONS:
+                raise ValueError(
+                    f"decisions.jsonl line {line_num} has invalid disposition "
+                    f"(type={type(disp).__name__}); expected one of {sorted(VALID_DEDUP_DISPOSITIONS)}"
+                )
+
+            if "certified_clean" not in row:
+                raise ValueError(
+                    f"decisions.jsonl line {line_num} missing required 'certified_clean' field"
+                )
+            is_clean = row["certified_clean"]
+            if type(is_clean) is not bool:
+                raise ValueError(
+                    f"decisions.jsonl line {line_num} 'certified_clean' must be a strict boolean, "
+                    f"got {type(is_clean).__name__}"
+                )
+            expected_clean = disp == "certified_clean"
+            if is_clean != expected_clean:
+                raise ValueError(
+                    f"decisions.jsonl line {line_num} contradicts disposition={disp!r} "
+                    f"with certified_clean={is_clean!r}"
+                )
+
+            seen_gids.add(gid)
+            counts[disp] += 1
+            if is_clean:
+                clean_gids.add(gid)
+
+    missing_n = len(expected_set - seen_gids)
+    unexpected_n = len(seen_gids - expected_set)
+    if missing_n > 0 or unexpected_n > 0:
+        raise ValueError(
+            f"Dedup decisions.jsonl 1-to-1 query coverage mismatch: "
+            f"expected={len(expected_set)}, seen={len(seen_gids)}, "
+            f"missing={missing_n}, unexpected={unexpected_n}"
+        )
+
+    return clean_gids, {
+        "n_screened": len(expected_set),
+        "n_clean": len(clean_gids),
+        "counts_by_class": dict(sorted(counts.items())),
+    }
 
 
 def _run_calibrated_dedup(
@@ -1208,7 +2234,7 @@ def _run_calibrated_dedup(
 ) -> Tuple[Set[str], Dict[str, Any]]:
     """Run Wave 8E calibrated `grm dedup` (`s=10000`, `k=21`, + Stage-2 MTB exact tie-break)."""
     if not t1_gids:
-        return set(), {"n_screened": 0}
+        return set(), {"n_screened": 0, "n_clean": 0, "counts_by_class": {}}
     idx_dir = work_dir / "dedup_ref_idx"
     screen_dir = work_dir / "dedup_screen_out"
     sp_display = species.replace("_", " ").capitalize()
@@ -1226,6 +2252,8 @@ def _run_calibrated_dedup(
                 gid = fa.name[:-7]
                 rf.write(json.dumps({"genome_id": gid, "species": sp_display}) + "\n")
 
+    # Remove any stale index manifest so validation strictly checks freshly generated output.
+    (idx_dir / "manifest.json").unlink(missing_ok=True)
     cmd_idx = [
         str(grm_bin), "dedup", "index",
         "--metadata", str(ref_meta_path),
@@ -1236,13 +2264,10 @@ def _run_calibrated_dedup(
         "--out", str(idx_dir),
     ]
     subprocess.run(cmd_idx, check=True)
-    # Fail closed if reference index contains zero records.
-    manifest_p = idx_dir / "manifest.json"
-    if manifest_p.exists():
-        m_doc = json.loads(manifest_p.read_text(encoding="utf-8"))
-        if int(m_doc.get("record_count", m_doc.get("n_records", 1))) == 0:
-            raise RuntimeError(f"grm dedup index wrote 0 reference records from {train_fasta_dir}")
+    validate_dedup_index_manifest(idx_dir)
 
+    # Remove any stale decisions.jsonl prior to running `grm dedup screen`.
+    (screen_dir / "decisions.jsonl").unlink(missing_ok=True)
     cmd_scr = [
         str(grm_bin), "dedup", "screen",
         "--reference", str(idx_dir),
@@ -1258,30 +2283,7 @@ def _run_calibrated_dedup(
         cmd_scr.extend(["--stage2-exact-ref-fasta-dir", str(train_fasta_dir), "--stage2-exact-k", "21"])
     subprocess.run(cmd_scr, check=True)
 
-    # Parse per-genome `QueryDecision` verdicts internally (`decisions.jsonl`; NEVER emit genome IDs).
-    counts: Dict[str, int] = collections.Counter()
-    clean_gids: Set[str] = set()
-    verdicts_path = screen_dir / "decisions.jsonl"
-    if not verdicts_path.exists():
-        for cand in sorted(screen_dir.glob("*.jsonl")):
-            verdicts_path = cand
-            break
-    if verdicts_path.exists():
-        with open(verdicts_path, "rt", encoding="utf-8") as vf:
-            for line in vf:
-                if not line.strip():
-                    continue
-                row = json.loads(line)
-                gid = str(row.get("genome_id") or row.get("query_id") or "")
-                disp = str(row.get("disposition") or "certified_clean")
-                is_clean = bool(row.get("certified_clean", disp == "certified_clean"))
-                counts[disp] += 1
-                if gid and is_clean:
-                    clean_gids.add(gid)
-    else:
-        raise RuntimeError(f"grm dedup screen did not write decisions.jsonl under {screen_dir}")
-
-    return clean_gids, {"n_screened": len(t1_gids), "n_clean": len(clean_gids), "counts_by_class": dict(counts)}
+    return parse_dedup_decisions(screen_dir, t1_gids)
 
 
 def _run_amrfinder_batch(
@@ -1650,7 +2652,7 @@ LEGACY_MIC_ARMS: Tuple[str, ...] = (
 
 
 def _resolve_mic_arms(mic_arms: Optional[Sequence[str]] = None) -> Tuple[str, ...]:
-    """Resolve requested `--exp-mic` arms, defaulting to Area 4B-v2 (`oof-auglag-b1` + legacy comparators)."""
+    """Resolve requested `--exp-mic` arms fail-closed, rejecting unsupported reporting arms."""
     if not mic_arms:
         return DEFAULT_MIC_ARMS_V2
     cleaned: List[str] = []
@@ -1659,7 +2661,52 @@ def _resolve_mic_arms(mic_arms: Optional[Sequence[str]] = None) -> Tuple[str, ..
             name = tok.strip()
             if name and name not in cleaned:
                 cleaned.append(name)
-    return tuple(cleaned) if cleaned else DEFAULT_MIC_ARMS_V2
+    if not cleaned:
+        return DEFAULT_MIC_ARMS_V2
+    unsupported = [a for a in cleaned if a not in SUPPORTED_BLOCK_T1_MIC_ARMS]
+    if unsupported:
+        raise ValueError(
+            f"Unsupported --mic-arms for Block T1 reporting: {unsupported}; "
+            f"supported arms are {sorted(SUPPORTED_BLOCK_T1_MIC_ARMS)}"
+        )
+    return tuple(cleaned)
+
+
+def _mic_arms_accept_program_tables(arms: Sequence[str]) -> bool:
+    """Return True iff at least one requested MIC arm accepts `--exp-mic-program-tables` in `src/learn/micplan.rs`."""
+    return any(str(a).strip() in MIC_ARMS_ACCEPTING_PROGRAM_TABLES for a in arms)
+
+
+def _build_native_mic_learn_cmd(
+    grm_bin: Path,
+    ch_root: Path,
+    species: str,
+    fold_path: Path,
+    mic_out_dir: Path,
+    resolved_arms: Sequence[str],
+    groups_tsv: Path,
+    amr_all_dir: Optional[Path] = None,
+) -> List[str]:
+    """Construct `grm learn --exp-mic` command, attaching `--exp-mic-program-tables` only when accepted."""
+    arms_arg = ",".join(resolved_arms)
+    cmd = [
+        str(grm_bin), "--data", str(ch_root),
+        "learn", "--species", species,
+        "--fold-file", str(fold_path),
+        "--fold-out", str(mic_out_dir),
+        "--exp-mic", arms_arg,
+    ]
+    if _mic_arms_accept_program_tables(resolved_arms):
+        if amr_all_dir is None:
+            raise ValueError(
+                "amr_all_dir is required when an AMR-program MIC arm is requested"
+            )
+        cmd.extend(["--exp-mic-program-tables", str(amr_all_dir)])
+    cmd.extend([
+        "--exp-mic-groups", str(groups_tsv),
+        "--force",
+    ])
+    return cmd
 
 
 def _run_native_rust_mic_t1(
@@ -1698,18 +2745,26 @@ def _run_native_rust_mic_t1(
     if not eligible_mic_ds:
         return []
 
+    resolved_arms = _resolve_mic_arms(mic_arms)
+    requested_arms = set(resolved_arms)
+    use_program_tables = _mic_arms_accept_program_tables(resolved_arms)
+
     # Run per-dataset (and chunk T1 if train+T1 > 4000) to strictly respect `src/matrix.rs::REVIEWED_COLUMNS = 4096`.
     # Copy real files (NOT symlinks!) because `src/analysis.rs::load_mic_program_block` explicitly refuses symlinks.
-    amr_all = work_dir / "mic_amr_all"
-    amr_all.mkdir(parents=True, exist_ok=True)
-    for src_d in (train_amr_dir, t1_amr_dir):
-        if src_d.exists():
-            for p_tsv in src_d.glob("*.tsv"):
-                dst = amr_all / p_tsv.name
-                if dst.is_symlink():
-                    dst.unlink()
-                if not dst.exists():
-                    shutil.copy2(p_tsv.resolve(), dst)
+    # Clean any stale directory before repopulating, and skip populating entirely when no AMR-program arm is requested.
+    amr_all: Optional[Path] = None
+    amr_all_dir = work_dir / "mic_amr_all"
+    if amr_all_dir.exists():
+        shutil.rmtree(amr_all_dir)
+    if use_program_tables:
+        amr_all = amr_all_dir
+        amr_all.mkdir(parents=True, exist_ok=True)
+        for src_d in (train_amr_dir, t1_amr_dir):
+            if src_d.exists():
+                for p_tsv in sorted(src_d.glob("*.tsv")):
+                    dst = amr_all / p_tsv.name
+                    if not dst.exists():
+                        shutil.copy2(p_tsv.resolve(), dst)
 
     orig_ds = json.loads((refit_root / "curated" / "datasets.json").read_text(encoding="utf-8"))
     orig_entries = orig_ds.get("datasets", orig_ds) if isinstance(orig_ds, dict) else orig_ds
@@ -1728,9 +2783,6 @@ def _run_native_rust_mic_t1(
             if gid and dr and rep_call in ("R", "S"):
                 precut_pheno_by_ds_gid[f"{species}__{dr}"][gid] = line
 
-    resolved_arms = _resolve_mic_arms(mic_arms)
-    requested_arms = set(resolved_arms)
-    arms_arg = ",".join(resolved_arms)
     mic_summaries: List[Dict[str, Any]] = []
 
     for ds_id, is_primary_p3 in eligible_mic_ds:
@@ -1847,17 +2899,18 @@ def _run_native_rust_mic_t1(
                 fold_path = ch_root / "fold.json"
                 fold_path.write_text(json.dumps(fold_doc), encoding="utf-8")
 
+                mic_cmd = _build_native_mic_learn_cmd(
+                    grm_bin,
+                    ch_root,
+                    species,
+                    fold_path,
+                    mic_out_dir,
+                    resolved_arms,
+                    groups_tsv,
+                    amr_all,
+                )
                 proc = subprocess.run(
-                    [
-                        str(grm_bin), "--data", str(ch_root),
-                        "learn", "--species", species,
-                        "--fold-file", str(fold_path),
-                        "--fold-out", str(mic_out_dir),
-                        "--exp-mic", arms_arg,
-                        "--exp-mic-program-tables", str(amr_all),
-                        "--exp-mic-groups", str(groups_tsv),
-                        "--force",
-                    ],
+                    mic_cmd,
                     capture_output=True,
                     text=True,
                 )
@@ -1879,7 +2932,7 @@ def _run_native_rust_mic_t1(
                 if cands:
                     res_file = cands[0]
             if res_file.exists():
-                mdoc = json.loads(res_file.read_text(encoding="utf-8"))
+                mdoc = _json_loads_strict(res_file.read_text(encoding="utf-8"))
                 folds = mdoc.get("folds", [])
                 all_tested.extend(mdoc.get("tested", []))
                 if folds:
@@ -1908,55 +2961,189 @@ def _run_native_rust_mic_t1(
 
         if not all_tested:
             continue
-        tested = all_tested
-
-        scored_arms: Dict[str, Any] = {
-            "median": agg.score_mic_predictions(tested, "median", sigma=1.0, breakpoint_step=bp),
-        }
-        if "released" in requested_arms:
-            scored_arms["released"] = agg.score_mic_predictions(tested, "released", sigma=1.0, breakpoint_step=bp)
-        if "aft-amr" in requested_arms:
-            scored_arms["aft_amr"] = agg.score_mic_predictions(tested, "aft_amr", sigma=sigma_aft, breakpoint_step=bp)
-        if "amr-plus-k31-resid" in requested_arms:
-            scored_arms["amr_plus_k31_resid"] = agg.score_mic_predictions(tested, "amr_plus_k31_resid", sigma=sigma_aft, breakpoint_step=bp)
-        if "plate-clamped-sigma15-clip" in requested_arms:
-            scored_arms["plate_clamped_sigma15_clip"] = agg.score_mic_predictions(
-                tested,
-                "plate_clamped_sigma15_clip",
-                latent_field="plate_clamped_sigma15_latent",
-                sigma=sigma_dual,
-                breakpoint_step=bp,
-            )
-        if "censoradmet-auglag" in requested_arms:
-            scored_arms["censoradmet_auglag"] = agg.score_mic_predictions(tested, "censoradmet_auglag", sigma=1.0, breakpoint_step=bp)
-        if "oof-auglag-b1" in requested_arms:
-            scored_arms["oof_auglag_b1"] = agg.score_mic_predictions(
-                tested,
-                "oof_auglag_b1",
-                latent_field="oof_auglag_b1_latent",
-                sigma=sigma_oof_b1,
-                breakpoint_step=bp,
-            )
-
-        mic_entry: Dict[str, Any] = {
-            "dataset": ds_id,
-            "species": species,
-            "drug": drug_sl,
-            "primary_p3_eligible": is_primary_p3,
-            "n_test_mic": len(tested),
-            "n_test_exact": sum(1 for t in tested if str(t.get("censor", "")).lower() == "exact"),
-            "breakpoint_r_above": bp,
-            "dual_head_clinical_disagreements": dual_clin_disagreements,
-            "arms": scored_arms,
-        }
-        if "oof-auglag-b1" in requested_arms:
-            mic_entry["oof_auglag_b1_sigma"] = sigma_oof_b1
-            mic_entry["oof_auglag_b1_clinical_disagreements"] = oof_b1_clin_disagreements
-            if oof_b1_grouping is not None:
-                mic_entry["oof_auglag_b1_grouping"] = oof_b1_grouping
+        mic_entry = _summarize_mic_tested_rows(
+            ds_id=ds_id,
+            species=species,
+            drug_sl=drug_sl,
+            tested=all_tested,
+            requested_arms=requested_arms,
+            is_primary_p3_prespecified=is_primary_p3,
+            bp=bp,
+            sigma_aft=sigma_aft,
+            sigma_dual=sigma_dual,
+            sigma_oof_b1=sigma_oof_b1,
+            dual_clin_disagreements=dual_clin_disagreements,
+            oof_b1_clin_disagreements=oof_b1_clin_disagreements,
+            oof_b1_grouping=oof_b1_grouping,
+        )
         mic_summaries.append(mic_entry)
 
     return mic_summaries
+
+
+def _has_valid_mic_prediction(
+    row: Dict[str, Any],
+    arm_field: str,
+    *,
+    latent_field: Optional[str] = None,
+) -> bool:
+    pred = row.get(arm_field)
+    if pred is None or isinstance(pred, bool) or not isinstance(pred, (int, float, np.integer, np.floating)):
+        return False
+    if not math.isfinite(float(pred)):
+        return False
+    if latent_field is not None:
+        lat = row.get(latent_field)
+        if lat is not None:
+            if isinstance(lat, bool) or not isinstance(lat, (int, float, np.integer, np.floating)):
+                return False
+            if not math.isfinite(float(lat)):
+                return False
+    return True
+
+
+def _summarize_mic_tested_rows(
+    *,
+    ds_id: str,
+    species: str,
+    drug_sl: str,
+    tested: Sequence[Dict[str, Any]],
+    requested_arms: Set[str],
+    is_primary_p3_prespecified: bool,
+    bp: Optional[int],
+    sigma_aft: float = 1.0,
+    sigma_dual: float = 1.0,
+    sigma_oof_b1: float = 1.0,
+    dual_clin_disagreements: int = 0,
+    oof_b1_clin_disagreements: int = 0,
+    oof_b1_grouping: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Score MIC tested rows on strictly matched paired observations for P3 eligibility."""
+    primary_arm_slug: Optional[str] = None
+    primary_arm_field: Optional[str] = None
+    primary_latent_field: Optional[str] = None
+    has_any_oof_b1 = any(
+        _has_valid_mic_prediction(row, "oof_auglag_b1", latent_field="oof_auglag_b1_latent")
+        for row in tested
+    )
+    if "oof-auglag-b1" in requested_arms and (has_any_oof_b1 or "plate-clamped-sigma15-clip" not in requested_arms):
+        primary_arm_slug = "oof-auglag-b1"
+        primary_arm_field = "oof_auglag_b1"
+        primary_latent_field = "oof_auglag_b1_latent"
+    elif "plate-clamped-sigma15-clip" in requested_arms:
+        primary_arm_slug = "plate-clamped-sigma15-clip"
+        primary_arm_field = "plate_clamped_sigma15_clip"
+        primary_latent_field = "plate_clamped_sigma15_latent"
+
+    if "released" in requested_arms and primary_arm_field is not None:
+        paired_rows = [
+            row
+            for row in tested
+            if _has_valid_mic_prediction(row, "released")
+            and _has_valid_mic_prediction(row, primary_arm_field, latent_field=primary_latent_field)
+        ]
+    elif "released" in requested_arms:
+        paired_rows = [row for row in tested if _has_valid_mic_prediction(row, "released")]
+    elif primary_arm_field is not None:
+        paired_rows = [
+            row
+            for row in tested
+            if _has_valid_mic_prediction(row, primary_arm_field, latent_field=primary_latent_field)
+        ]
+    else:
+        paired_rows = list(tested)
+
+    scored_arms: Dict[str, Any] = {
+        "median": agg.score_mic_predictions(tested, "median", sigma=1.0, breakpoint_step=bp),
+    }
+    if "released" in requested_arms:
+        scored_arms["released"] = agg.score_mic_predictions(paired_rows, "released", sigma=1.0, breakpoint_step=bp)
+    if "aft-amr" in requested_arms:
+        scored_arms["aft_amr"] = agg.score_mic_predictions(tested, "aft_amr", sigma=sigma_aft, breakpoint_step=bp)
+    if "amr-plus-k31-resid" in requested_arms:
+        scored_arms["amr_plus_k31_resid"] = agg.score_mic_predictions(tested, "amr_plus_k31_resid", sigma=sigma_aft, breakpoint_step=bp)
+    if "plate-clamped-sigma15-clip" in requested_arms:
+        dual_rows = paired_rows if primary_arm_slug == "plate-clamped-sigma15-clip" else tested
+        scored_arms["plate_clamped_sigma15_clip"] = agg.score_mic_predictions(
+            dual_rows,
+            "plate_clamped_sigma15_clip",
+            latent_field="plate_clamped_sigma15_latent",
+            sigma=sigma_dual,
+            breakpoint_step=bp,
+        )
+    if "censoradmet-auglag" in requested_arms:
+        scored_arms["censoradmet_auglag"] = agg.score_mic_predictions(tested, "censoradmet_auglag", sigma=1.0, breakpoint_step=bp)
+    if "oof-auglag-b1" in requested_arms:
+        oof_rows = paired_rows if primary_arm_slug == "oof-auglag-b1" else tested
+        scored_arms["oof_auglag_b1"] = agg.score_mic_predictions(
+            oof_rows,
+            "oof_auglag_b1",
+            latent_field="oof_auglag_b1_latent",
+            sigma=sigma_oof_b1,
+            breakpoint_step=bp,
+        )
+
+    n_paired_mic = len(paired_rows)
+    n_paired_exact = sum(1 for t in paired_rows if str(t.get("censor", "")).lower() == "exact")
+    rel_arm = scored_arms.get("released")
+    prim_arm = scored_arms.get(primary_arm_field) if primary_arm_field else None
+    arms_matched = bool(
+        rel_arm is not None
+        and prim_arm is not None
+        and rel_arm.get("n_mic") == n_paired_mic
+        and prim_arm.get("n_mic") == n_paired_mic
+        and rel_arm.get("n_exact") == n_paired_exact
+        and prim_arm.get("n_exact") == n_paired_exact
+        and rel_arm.get("n_ca") == n_paired_mic
+        and prim_arm.get("n_ca") == n_paired_mic
+        and rel_arm.get("n_nll") == n_paired_mic
+        and prim_arm.get("n_nll") == n_paired_mic
+        and math.isfinite(float(rel_arm.get("interval_nll", float("nan"))))
+        and math.isfinite(float(prim_arm.get("interval_nll", float("nan"))))
+        and math.isfinite(float(rel_arm.get("ca", float("nan"))))
+        and math.isfinite(float(prim_arm.get("ca", float("nan"))))
+        and math.isfinite(float(rel_arm.get("ea_exact", float("nan"))))
+        and math.isfinite(float(prim_arm.get("ea_exact", float("nan"))))
+    )
+    is_primary_p3_actual = bool(
+        is_primary_p3_prespecified
+        and bp is not None
+        and arms_matched
+        and n_paired_mic >= 100
+        and n_paired_exact >= 50
+    )
+    mic_excluded_reason: Optional[str] = None
+    if not is_primary_p3_actual:
+        if not is_primary_p3_prespecified:
+            mic_excluded_reason = "not_prespecified_primary_p3"
+        elif bp is None:
+            mic_excluded_reason = "missing_breakpoint"
+        elif n_paired_mic < 100 or n_paired_exact < 50:
+            mic_excluded_reason = "below_p3_sample_floor"
+        else:
+            mic_excluded_reason = "unpaired_or_missing_arm_predictions"
+    mic_entry: Dict[str, Any] = {
+        "dataset": ds_id,
+        "species": species,
+        "drug": drug_sl,
+        "primary_arm": primary_arm_field,
+        "primary_p3_eligible": is_primary_p3_actual,
+        "excluded_reason": mic_excluded_reason,
+        "n_test_mic": n_paired_mic,
+        "n_test_exact": n_paired_exact,
+        "n_paired_mic": n_paired_mic,
+        "n_paired_exact": n_paired_exact,
+        "n_test_mic_raw": len(tested),
+        "breakpoint_r_above": bp,
+        "dual_head_clinical_disagreements": dual_clin_disagreements,
+        "arms": scored_arms,
+    }
+    if "oof-auglag-b1" in requested_arms:
+        mic_entry["oof_auglag_b1_sigma"] = sigma_oof_b1
+        mic_entry["oof_auglag_b1_clinical_disagreements"] = oof_b1_clin_disagreements
+        if oof_b1_grouping is not None:
+            mic_entry["oof_auglag_b1_grouping"] = oof_b1_grouping
+    return mic_entry
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1967,8 +3154,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--train-amr-dir", default=None)
     ap.add_argument("--later-records", required=True)
     ap.add_argument("--later-genomes", default=None)
-    ap.add_argument("--outside-study-candidates", default=None)
+    ap.add_argument(
+        "--outside-study-candidates",
+        "--outside-study-pairs",
+        dest="outside_study_candidates",
+        default=None,
+        help="Path to outside-study candidates.tsv(.gz) or pairs.tsv(.gz) for first/second-look stratification (fail-closed schema check)",
+    )
+    ap.add_argument(
+        "--outside-study-schema",
+        default="auto",
+        choices=("auto", "candidates", "pairs"),
+        help="Enforce a specific outside-study table schema ('candidates', 'pairs', or 'auto')",
+    )
     ap.add_argument("--dedup-thresholds", required=True)
+    ap.add_argument(
+        "--frozen-commit-sha",
+        default=None,
+        help="Optional expected 40-hex lowercase git commit SHA pinned into report and Step-8 provenance",
+    )
+    ap.add_argument(
+        "--allow-step8-cache",
+        action="store_true",
+        help="Opt-in reuse of provenance-verified step8_datasets_cache.json (disabled unconditionally by default)",
+    )
+    ap.add_argument(
+        "--strict-hygiene-edge-spike",
+        action="store_true",
+        help="Treat plate-edge MIC pile-ups >=50%% as blocking failures in pre-unseal data hygiene gate",
+    )
     ap.add_argument("--amrkit-tar", default=None)
     ap.add_argument("--amrfinder-bin", default=None)
     ap.add_argument("--amrfinder-db", default=None)
