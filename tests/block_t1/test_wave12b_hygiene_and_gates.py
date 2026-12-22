@@ -6,11 +6,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from scipy import sparse
@@ -76,6 +78,19 @@ def _make_clean_hygiene_inputs(seed: int = 1201, n: int = 120):
 
 
 class TestDataHygieneGate(unittest.TestCase):
+    def test_cli_report_digest_is_independent_of_elapsed_time(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "input.json"
+            source.write_text(json.dumps({"y_binary": [0, 1] * 60}), encoding="utf-8")
+            reports = []
+            for run, duration in enumerate((0.125, 0.75)):
+                output = Path(tmp) / f"report-{run}.json"
+                with patch.object(DHG.time, "perf_counter", side_effect=[0.0, duration]):
+                    self.assertEqual(DHG.main(["--input", str(source), "--out-json", str(output)]), 0)
+                reports.append(output.read_bytes())
+            self.assertEqual(hashlib.sha256(reports[0]).digest(), hashlib.sha256(reports[1]).digest())
+            self.assertEqual(reports[0], reports[1])
+
     def test_clean_dataset_passes_all_7_assertions_and_zero_id_hygiene(self) -> None:
         inputs = _make_clean_hygiene_inputs()
         report = DHG.run_data_hygiene_gate(**inputs)
