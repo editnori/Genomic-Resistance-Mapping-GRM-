@@ -20,7 +20,7 @@ Each count stands alone: the tests ran on separate sets of datasets, so their co
 | Questions with a committed answer | 46: 19 answers, 8 comparisons and 19 changes |
 | Outside tools and learners compared | 7: 3 published tools and 4 other learners |
 | Tools built | The pipeline (14 stages), the site and 6 standalone tools |
-| Checks | 1,642 named Rust tests and 45 Python suites on every change |
+| Checks | 1,642 named Rust tests and 46 Python suites on every change |
 
 ## Answers
 
@@ -272,6 +272,8 @@ These tools run from one command on their own inputs, need no release report, an
 | Selective-calling summary | Reads the files `grm learn --exp-selective` writes and tests, species by species, whether abstaining cuts very major errors ([docs/selective-calling.md](docs/selective-calling.md)) | `python3 -I scripts/selective/summarize.py <selective_dir> --out <summary_dir>` | `tests/selective` |
 | K-mer counter | Counts canonical k-mers in FASTA or FASTQ files within a memory budget and writes a verified table ([docs/kcount-counter.md](docs/kcount-counter.md)) | `grm kcount count --input <reads.fa> --k <k> --out <table.ktab>` | `cargo test` (`tests/kcount_*.rs`) |
 | K-mer counter benchmark | Generates a synthetic cohort and times k-mer counting and matrix tools on it. It has no page of its own | `python3 -I scripts/kmer-bench/cli.py generate --out <cohort>`, then `python3 -I scripts/kmer-bench/cli.py run --cohort-dir <cohort> --out-dir <out> --dry-run` | `tests/kmer_bench` |
+
+**Reporting review.** Run `python3 -I scripts/reporting-review/report.py` to see how many Revision 14 reports met both research limits by point estimate and how many met, missed or remained undecided under the interval check. The [reporting review guide](docs/reporting-review.md) shows how to check an anonymous table of repeat counts and save the report as JSON or HTML.
 
 ## Evaluation
 

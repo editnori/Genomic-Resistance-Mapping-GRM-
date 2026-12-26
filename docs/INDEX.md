@@ -79,6 +79,7 @@ Every document under `docs/`, grouped by purpose. For the headline Revision 14 n
 
 | Document | Summary |
 | --- | --- |
+| [reporting-review.md](reporting-review.md) | Review Revision 14 error limits and check anonymous counts of pairs with more than one record. |
 | [research/public-health-evaluation.md](research/public-health-evaluation.md) | Eleven evaluation methods and four questions, with public evidence states, primary sources, and a worked time-split example separating a net error difference from paired changes. |
 | [research/cefepime-surveillance.md](research/cefepime-surveillance.md) | Cefepime papers for six reporting projects, with assays, interpretation rules, search queries, archive counts, and limits on performing-lab linkage. |
 | [research/rawread-concordance-v17.md](research/rawread-concordance-v17.md) | Concise zero-ID summary of the 12-cohort retrospective raw-read concordance audit and the opt-in v17 Rust and Python data-hygiene guardrails, bounded under the four-tier evidence contract. |

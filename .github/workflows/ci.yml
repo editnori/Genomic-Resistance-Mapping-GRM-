@@ -359,6 +359,9 @@ jobs:
           # Pure-Python offline unit tests for v17 raw-read triage and data-hygiene guards (scripts/rawread-triage/).
           - suite: scripts/rawread-triage/tests
             top: ""
+          # Offline tests for scripts/reporting-review/, discovered without -t .
+          - suite: tests/reporting_review
+            top: ""
     env:
       SUITE: ${{ matrix.suite }}
       TOP: ${{ matrix.top }}
