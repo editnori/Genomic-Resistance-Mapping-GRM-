@@ -7,14 +7,14 @@ import { ScatterMap, type MapPoint } from "../../charts/ScatterMap";
 import { Dot, LegendItem, PanelState, Section } from "../../ui/primitives";
 
 /** Share of resistant isolates held by the three lineages with the most. */
-const topThreeShare = (r: DatasetReport): { lineages: number; share: number } => {
+const topThreeShare = (r: DatasetReport): { lineages: number; share: number | null } => {
   const counts = new Map<number, number>();
   r.samples.forEach((s) => {
     if (s.resistant) counts.set(s.lineage, (counts.get(s.lineage) ?? 0) + 1);
   });
   const sorted = [...counts.values()].sort((a, b) => b - a);
   const top = sorted.slice(0, 3).reduce((a, b) => a + b, 0);
-  return { lineages: counts.size, share: r.counts.resistant === 0 ? 0 : top / r.counts.resistant };
+  return { lineages: counts.size, share: r.counts.resistant === 0 ? null : top / r.counts.resistant };
 };
 
 export const LineageSection = ({ r }: { r: DatasetReport }) => {
@@ -57,7 +57,7 @@ export const LineageSection = ({ r }: { r: DatasetReport }) => {
       id="ds-lineages"
       title="Lineages"
       question="Each dot is one genome of this species, placed so that close relatives sit near each other; a lineage is a group of close relatives. Where resistant dots cluster, resistance follows lineages."
-      answer={`Resistant isolates fall in ${plural(spread.lineages, "lineage")} of ${int(r.counts.lineages)}; the three with the most hold ${pct(spread.share)} of them.`}
+      answer={spread.share === null ? "No resistant isolates are recorded." : `Resistant isolates fall in ${plural(spread.lineages, "lineage")}${r.counts.lineages === undefined ? "" : ` of ${int(r.counts.lineages)}`}; the three with the most hold ${pct(spread.share)} of them.`}
       right={
         best !== undefined ? (
           <label className="flex min-h-11 cursor-pointer items-center gap-2 text-control text-ink">

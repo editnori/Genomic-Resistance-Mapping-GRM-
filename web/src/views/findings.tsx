@@ -42,7 +42,7 @@ import {
   type WordingSummary,
   type Who,
 } from "../data/derive/evidence";
-import { leadPanel, panelsWithoutBest, pool, share, type PanelRowJoined } from "../data/derive/tests";
+import { coverageWords, noCallWords, leadPanel, panelsWithoutBest, pool, share, type PanelRowJoined } from "../data/derive/tests";
 import { BEST_LEARNER_WORDS, splitReasonShort } from "../data/derive/dataset";
 import { manifestAudit } from "../data/derive/evaluation";
 import { routeHref, type Navigator } from "../app/router";
@@ -271,6 +271,7 @@ export const cohortLead = (m: Manifest): string => {
 export const minimumSentence = (c: ClassMinimum): string => {
   const genomes = "selected genomes with a reported call and no conflicting call";
   if (c.kind === "value") return `A report needs ${int(c.value)} resistant and ${int(c.value)} susceptible ${genomes}.`;
+  if (c.kind === "unknown") return `A report needs enough resistant and susceptible ${genomes}. The class minimum is unavailable for some reports.`;
   if (c.kind === "unavailable") return `A report needs enough resistant and susceptible ${genomes}; no report records the minimum yet.`;
   return `A report needs enough resistant and susceptible ${genomes}: ${listWords(c.reports.map(([minimum, n]) => `at least ${int(minimum)} of each in ${plural(n, "report")}`))}.`;
 };
@@ -1171,7 +1172,7 @@ export const PanelFigure = ({
   const plotTop = PANEL_TOP;
   const plotBottom = PANEL_TOP + shown.length * rowH;
   const x = linear([0, 1], [labelW + 10, width - 20]);
-  const at01 = (r: PanelRowJoined) => ({ panel: share(r.caught, r.calledResistant) ?? 0, model: share(r.modelCaught, r.modelResistant) ?? 0 });
+  const at01 = (r: PanelRowJoined) => ({ panel: share(r.caught, r.calledResistant), model: share(r.modelCaught, r.modelResistant) });
   const refs = placeLabels(
     [
       ...(panelShare === null ? [] : [{ key: "panel", text: `Pooled panel ${pct(panelShare)}`, x: x(panelShare), anchor: "end" as const }]),
@@ -1189,11 +1190,11 @@ export const PanelFigure = ({
     const v = at01(r);
     return {
       key: r.dataset,
-      x: x(v.panel),
+      x: x(v.panel ?? v.model ?? 0.5),
       y: plotTop + i * rowH + rowH / 2,
       tip: () => [
-        { term: datasetTitle(r), text: `Targets found in ${int(r.caught)} of ${int(r.calledResistant)} resistant isolates with a panel call (${pct(v.panel)}); the learner calls ${int(r.modelCaught)} of ${int(r.modelResistant)} resistant (${pct(v.model)}).` },
-        ...(r.noCallResistant + r.noCallSusceptible > 0 ? [{ source: `No probe call: ${int(r.noCallResistant)} resistant, ${int(r.noCallSusceptible)} susceptible.` }] : []),
+        { term: datasetTitle(r), text: `Catalog total ${int(r.resistant)} resistant. Panel calls on ${int(r.calledResistant)} resistant isolates. Targets found in ${r.caught === null ? "an unknown number" : int(r.caught)}${v.panel === null ? " (share unavailable)" : ` (${pct(v.panel)})`}. The learner calls ${int(r.modelCaught)} of ${int(r.modelResistant)} resistant${v.model === null ? " (share unavailable)" : ` (${pct(v.model)})`}.` },
+        { source: `No probe call: ${noCallWords(r)}. ${coverageWords(r)}`.trim() },
       ],
     };
   });
@@ -1258,9 +1259,9 @@ export const PanelFigure = ({
                 fitted.lines[0]
               )}
             </text>
-            <line x1={x(v.panel)} x2={x(v.model)} y1={cy} y2={cy} stroke="var(--chart-axis)" strokeWidth={2} />
-            <circle cx={x(v.model)} cy={cy} r={4.5} fill="rgb(var(--paper-pure))" stroke="var(--chart-mark)" strokeWidth={2} />
-            <circle cx={x(v.panel)} cy={cy} r={4.5} fill="var(--chart-mark)" stroke="rgb(var(--paper-pure))" strokeWidth={1.5} />
+            {v.panel !== null && v.model !== null ? <line x1={x(v.panel)} x2={x(v.model)} y1={cy} y2={cy} stroke="var(--chart-axis)" strokeWidth={2} /> : null}
+            {v.model !== null ? <circle cx={x(v.model)} cy={cy} r={4.5} fill="rgb(var(--paper-pure))" stroke="var(--chart-mark)" strokeWidth={2} /> : null}
+            {v.panel !== null ? <circle cx={x(v.panel)} cy={cy} r={4.5} fill="var(--chart-mark)" stroke="rgb(var(--paper-pure))" strokeWidth={1.5} /> : null}
           </g>
         );
       })}
@@ -1322,18 +1323,21 @@ export const panelsFinding = (m: Manifest, opts: FindingOptions): Finding => {
     };
   }
   const p = pool(lead.rows);
-  const same = p.calledResistant === p.modelResistant;
-  const found = pct(share(p.caught, p.calledResistant));
-  const called = pct(share(p.modelCaught, p.modelResistant));
-  const shares = `${lead.name} targets are found in ${found} of ${int(p.calledResistant)} resistant isolates${same ? "" : " with a panel call"}${opts.page ? ` across ${plural(p.datasets, "dataset")}` : ""}; the best learner calls ${called} of ${same ? "them" : int(p.modelResistant)} resistant.`;
+  const found = share(p.caught, p.calledResistant);
+  const called = share(p.modelCaught, p.modelResistant);
+  const learner = lead.rows.every((r) => r.modelResistant === r.resistant) ? BEST_LEARNER_WORDS : "the best random-split learner";
+  const shares = `The catalog lists ${int(p.resistant)} resistant isolates for ${lead.name}${opts.page ? ` across ${plural(p.datasets, "dataset")}` : ""}. The panel calls ${int(p.calledResistant)} of these. ${found === null ? "The target share is unavailable" : `${pct(found)} of those called carry a target`}. The best learner scores ${int(p.modelResistant)} resistant isolates${called === null ? " (share unavailable)" : ` and calls ${pct(called)} resistant`}.`;
+  const references = found !== null && called !== null ? " Both lines show pooled shares."
+    : found !== null ? " The line shows the pooled panel share."
+    : called !== null ? " The line shows the pooled learner share." : "";
   return {
     id: "panels",
     title: "Simulated PCR panels",
     result: opts.page ? `${PANEL_INTRO} ${shares}` : shares,
     figure: (fit: PagedFit) => <PanelFigure rows={lead.rows} height={fit.height} onOpen={opts.nav?.openDataset} page={fit.page} pages={fit.pages} onPages={fit.onPages} />,
-    caption: `Each row is one of ${int(p.datasets)} datasets, and the two lines count every row together. Panel targets are found in assembled genomes by k-mer containment, in silico, meaning by computer with no lab test; the learner is ${BEST_LEARNER_WORDS}.${
-      p.noCallResistant > 0 ? ` ${plural(p.noCallResistant, "resistant isolate")} with no probe call ${p.noCallResistant === 1 ? "is" : "are"} left out of the panel share only.` : ""
-    }${noBestWords(panelsWithoutBest(m), " with a simulated panel")}`,
+    caption: `Each row is one of ${int(p.datasets)} datasets.${references} Panel targets are found in assembled genomes by k-mer containment, in silico, meaning by computer with no lab test. The learner is ${learner}.${
+      p.noCallResistant > 0 ? ` The panel share excludes ${plural(p.noCallResistant, "reported resistant isolate")} with no probe call.` : ""
+    }${p.noCallIncomplete ? " No-call totals are unavailable." : ""} ${coverageWords(p)}${noBestWords(panelsWithoutBest(m), " with a simulated panel")}`.trim(),
     span: "unit",
     more: evidence,
     continues: true,

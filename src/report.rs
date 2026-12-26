@@ -46,13 +46,177 @@ pub const RULE_TEXT_VERSION: u32 = 3;
 
 /// Replace a complete file so a dashboard request cannot read partial JSON.
 pub(crate) fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    check_target(path)?;
     let pending = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    std::fs::write(&pending, bytes)?;
-    std::fs::rename(&pending, path)?;
+    let mut file = std::fs::File::create_new(&pending)?;
+    let written = file.write_all(bytes);
+    drop(file);
+    if let Err(e) = written.and_then(|_| std::fs::rename(&pending, path)) {
+        let _ = std::fs::remove_file(&pending);
+        return Err(e.into());
+    }
     Ok(())
 }
 
-/// Summary rates. Panel and catalog rates are always present; a learner
+fn check_target(path: &Path) -> Result<()> {
+    match path.symlink_metadata() {
+        Ok(m) => anyhow::ensure!(m.is_file(), "expected file {}", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e).with_context(|| format!("check {}", path.display())),
+    }
+    Ok(())
+}
+
+fn report_lock(dir: &Path) -> Result<std::fs::File> {
+    anyhow::ensure!(
+        dir.symlink_metadata()?.is_dir(),
+        "expected directory {}",
+        dir.display()
+    );
+    #[cfg(not(windows))]
+    let lock = std::fs::File::open(dir)?;
+    // Windows cannot take a byte-range lock on a directory. Keep a stable
+    // file across builds so waiting writers always lock the same object.
+    #[cfg(windows)]
+    let lock = {
+        let path = dir.join(".report.lock");
+        check_target(&path)?;
+        std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?
+    };
+    lock.lock()?;
+    Ok(lock)
+}
+
+// Apply the same component rules before reading a source or staging a copy.
+// Reject drive prefixes, alternate streams and Windows device aliases too.
+fn valid_output_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    let device = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        stem.strip_prefix(prefix)
+            .is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n))
+    });
+    !device
+        && !name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
+        && !name.chars().any(char::is_control)
+        && !name.ends_with([' ', '.'])
+        && Path::new(name).file_name() == Some(name.as_ref())
+}
+
+/// One private directory per destination keeps every rename on its own filesystem.
+/// Retain only file names and lengths, never a batch of report bodies.
+struct StagedDir {
+    dest: std::path::PathBuf,
+    pending: std::path::PathBuf,
+    // None marks a completed rename. Keep the name for pruning, but
+    // relinquish ownership of its old path immediately.
+    files: BTreeMap<String, std::cell::Cell<Option<u64>>>,
+}
+
+impl StagedDir {
+    fn new(dest: &Path) -> Result<Self> {
+        std::fs::create_dir_all(dest)?;
+        anyhow::ensure!(
+            dest.symlink_metadata()?.is_dir(),
+            "expected directory {}",
+            dest.display()
+        );
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        // Never reuse or remove a directory left by a crashed process.
+        for n in 0u64.. {
+            let pending = dest.join(format!(".report-{}-{n}", std::process::id()));
+            match builder.create(&pending) {
+                Ok(()) => {
+                    return Ok(Self {
+                        dest: dest.into(),
+                        pending,
+                        files: BTreeMap::new(),
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e).with_context(|| format!("stage in {}", dest.display())),
+            }
+        }
+        unreachable!()
+    }
+
+    fn stage(&mut self, name: String, bytes: &[u8]) -> Result<()> {
+        use std::io::Write;
+        anyhow::ensure!(valid_output_name(&name), "invalid output name {name}");
+        let mut file = std::fs::File::create_new(self.pending.join(&name))
+            .with_context(|| format!("stage {name}"))?;
+        self.files
+            .insert(name, std::cell::Cell::new(Some(bytes.len() as u64)));
+        file.write_all(bytes)?;
+        Ok(())
+    }
+
+    fn check(&self) -> Result<()> {
+        for path in [&self.dest, &self.pending] {
+            anyhow::ensure!(
+                path.symlink_metadata()?.is_dir(),
+                "expected directory {}",
+                path.display()
+            );
+        }
+        for (name, len) in &self.files {
+            let src = self.pending.join(name);
+            let meta = src
+                .symlink_metadata()
+                .with_context(|| format!("check {}", src.display()))?;
+            anyhow::ensure!(
+                meta.is_file() && Some(meta.len()) == len.get(),
+                "invalid staged file {}",
+                src.display()
+            );
+            check_target(&self.dest.join(name))?;
+        }
+        Ok(())
+    }
+
+    fn install(&self, name: &str) -> Result<()> {
+        let staged = self.files.get(name).context("missing staged output")?;
+        anyhow::ensure!(staged.get().is_some(), "already installed");
+        let target = self.dest.join(name);
+        std::fs::rename(self.pending.join(name), &target)
+            .with_context(|| format!("publish {}", target.display()))?;
+        staged.set(None);
+        Ok(())
+    }
+}
+
+impl Drop for StagedDir {
+    fn drop(&mut self) {
+        if self.pending.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            for (name, staged) in &self.files {
+                if staged.get().is_some() {
+                    let _ = std::fs::remove_file(self.pending.join(name));
+                }
+            }
+            let _ = std::fs::remove_dir(&self.pending);
+        }
+    }
+}
+
+/// Summary rates. Unavailable panel rates serialize as null; a learner
 /// row's are None when it called no isolate, so an empty call set is written
 /// as null rather than 0% error.
 #[derive(Serialize, Deserialize, Clone, Copy, Default)]
@@ -73,6 +237,115 @@ pub struct Lite {
     /// the rates above. Absent (false) on every other row.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub null_fits_scored: bool,
+}
+
+fn panel_lite(m: &Value) -> Lite {
+    let rate = |key: &str| m.get(key)?.as_f64().filter(|x| (0.0..=1.0).contains(x));
+    Lite {
+        balanced_accuracy: rate("balanced_accuracy"),
+        sensitivity: rate("sensitivity"),
+        specificity: rate("specificity"),
+        vme: rate("vme"),
+        me: rate("me"),
+        auroc: rate("auroc"),
+        ..Lite::default()
+    }
+}
+
+struct CatalogCounts {
+    samples: usize,
+    k: Option<usize>,
+    resistant: usize,
+    labels_from_mic: Option<usize>,
+    labels_from_mic_excluded: Option<usize>,
+    min_class: Option<usize>,
+    features: Option<usize>,
+    lineages: Option<usize>,
+}
+
+fn catalog_counts(c: &Value) -> Result<CatalogCounts> {
+    anyhow::ensure!(c.is_object(), "counts");
+    let count = |key: &str| {
+        c.get(key)
+            .map(|v| {
+                v.as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .with_context(|| format!("counts.{key}"))
+            })
+            .transpose()
+    };
+    let samples = count("samples")?.context("counts.samples")?;
+    let resistant = count("resistant")?.context("counts.resistant")?;
+    anyhow::ensure!(resistant <= samples, "counts.resistant");
+    anyhow::ensure!(
+        count("susceptible")?.is_none_or(|n| n == samples - resistant),
+        "counts.susceptible"
+    );
+    let labels_from_mic = count("labels_from_mic")?;
+    anyhow::ensure!(
+        labels_from_mic.is_none_or(|n| n <= samples),
+        "counts.labels_from_mic"
+    );
+    Ok(CatalogCounts {
+        samples,
+        resistant,
+        labels_from_mic,
+        k: count("k")?,
+        labels_from_mic_excluded: count("labels_from_mic_excluded")?,
+        min_class: count("min_class")?,
+        features: count("features")?,
+        lineages: count("lineages")?,
+    })
+}
+
+struct PanelDisplay {
+    metrics: Lite,
+    counts: Option<Confusion>,
+    no_call: Option<NoCall>,
+}
+
+fn panel_display(p: &Value, totals: &CatalogCounts) -> Result<PanelDisplay> {
+    anyhow::ensure!(p.is_object(), "panels");
+    anyhow::ensure!(
+        p.get("metrics").is_none_or(Value::is_object),
+        "panels.metrics"
+    );
+    let m = &p["metrics"];
+    let no_call = match p.get("no_call") {
+        None | Some(Value::Null) => None,
+        Some(v) if !v.is_object() => anyhow::bail!("panels.no_call"),
+        Some(v) => Some(NoCall::deserialize(v).map_err(|_| anyhow::anyhow!("panels.no_call"))?),
+    };
+    let (r, s) = no_call.map_or((0, 0), |x| (x.resistant, x.susceptible));
+    anyhow::ensure!(
+        r <= totals.resistant && s <= totals.samples - totals.resistant,
+        "panels.no_call"
+    );
+    let counts = if ["n", "tp", "tn", "fp", "fn"]
+        .iter()
+        .any(|k| m.get(*k).is_some())
+    {
+        let c = Confusion::deserialize(m).map_err(|_| anyhow::anyhow!("panels.metrics.counts"))?;
+        // Panel metrics cover exactly the samples left after deferrals.
+        let called = [c.tp, c.tn, c.fp, c.fn_]
+            .into_iter()
+            .try_fold(0usize, usize::checked_add)
+            .context("panels.metrics.counts")?;
+        anyhow::ensure!(
+            called == c.n
+                && c.tp.checked_add(c.fn_) == Some(totals.resistant - r)
+                && c.tn.checked_add(c.fp) == Some(totals.samples - totals.resistant - s),
+            "panels.metrics.counts"
+        );
+        Some(c)
+    } else {
+        None
+    };
+    Ok(PanelDisplay {
+        metrics: panel_lite(m),
+        counts,
+        no_call,
+    })
 }
 
 fn lite(m: &Value) -> Lite {
@@ -268,7 +541,8 @@ pub struct CatalogRow {
     pub evaluation: Value,
     pub n: usize,
     pub n_resistant: usize,
-    pub labels_from_mic: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub labels_from_mic: Option<usize>,
     /// The report's `counts.labels_from_mic_excluded`; absent for reports
     /// that do not record it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -276,8 +550,10 @@ pub struct CatalogRow {
     /// The report's `counts.min_class`; 25 for a report that does not record
     /// it, the gate `grm learn` applied before reports recorded one.
     pub min_class: usize,
-    pub features: usize,
-    pub lineages: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub features: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lineages: Option<usize>,
     pub best_learner: Option<String>,
     pub best_random: Option<f64>,
     pub best_lineage: Option<f64>,
@@ -643,6 +919,7 @@ struct CrossPair {
 
 fn species_file(
     layout: &Layout,
+    files: &mut StagedDir,
     slug: &str,
     species: &str,
     datasets: &[&DatasetSpec],
@@ -774,12 +1051,7 @@ fn species_file(
         "genomes": rows,
         "cross": cross,
     });
-    let path = layout
-        .root
-        .join("report/species")
-        .join(format!("{slug}.json"));
-    crate::layout::ensure_parent(&path)?;
-    publish(&path, &serde_json::to_vec(&out)?)?;
+    files.stage(format!("{slug}.json"), &serde_json::to_vec(&out)?)?;
     Ok(Some((
         structure.genomes.len(),
         structure.lineages.n_clusters,
@@ -819,14 +1091,11 @@ fn refuse_experiment_report(report: &Value, src: &Path) -> Result<()> {
 pub fn build(layout: &Layout, legacy_kover: &Path) -> Result<std::path::PathBuf> {
     let kover = kover_benchmark(legacy_kover, REPORT_KOVER_REMEDY)?;
     let out_dir = layout.root.join("report");
-    std::fs::create_dir_all(out_dir.join("datasets"))?;
+    std::fs::create_dir_all(&out_dir)?;
     // `prune` removes every file this build did not publish, including one a
     // concurrent build has just published, so builds take turns: each holds
     // an exclusive lock on the report directory until it returns.
-    let lock =
-        std::fs::File::open(&out_dir).with_context(|| format!("open {}", out_dir.display()))?;
-    lock.lock()
-        .with_context(|| format!("lock {}", out_dir.display()))?;
+    let _lock = report_lock(&out_dir).with_context(|| format!("lock {}", out_dir.display()))?;
     let datasets: Vec<DatasetSpec> = serde_json::from_slice(
         &std::fs::read(layout.curated().join("datasets.json")).context("run `grm curate` first")?,
     )?;
@@ -857,22 +1126,34 @@ pub fn build(layout: &Layout, legacy_kover: &Path) -> Result<std::path::PathBuf>
     let mut species_rows = Vec::new();
     let mut panel_rows = Vec::new();
     let mut unsupported_rows = Vec::new();
-    let mut report_ks: BTreeSet<Option<u64>> = BTreeSet::new();
-    // File names this build publishes under datasets/ and species/.
-    let (mut dataset_files, mut species_files) = (BTreeSet::new(), BTreeSet::new());
+    let mut report_ks: BTreeSet<Option<usize>> = BTreeSet::new();
+    let mut root = StagedDir::new(&out_dir)?;
+    let mut dataset_files = StagedDir::new(&out_dir.join("datasets"))?;
+    let mut species_files = StagedDir::new(&out_dir.join("species"))?;
     for (species, specs) in &species_names {
         let slug = crate::curate::slug(species);
+        anyhow::ensure!(
+            valid_output_name(&format!("{slug}.json")),
+            "invalid species name"
+        );
         let phen = by_species_pheno
             .get(species)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let structure = species_file(layout, &slug, species, specs, phen, &genomes)?;
-        if structure.is_some() {
-            species_files.insert(format!("{slug}.json"));
-        }
+        let structure = species_file(
+            layout,
+            &mut species_files,
+            &slug,
+            species,
+            specs,
+            phen,
+            &genomes,
+        )?;
         let mut reported = 0;
         for spec in specs {
-            let src = layout.results_dir(&slug).join(format!("{}.json", spec.id));
+            let file = format!("{}.json", spec.id);
+            anyhow::ensure!(valid_output_name(&file), "invalid dataset name");
+            let src = layout.results_dir(&slug).join(&file);
             let bytes = match std::fs::read(&src) {
                 Ok(bytes) => bytes,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -881,45 +1162,45 @@ pub fn build(layout: &Layout, legacy_kover: &Path) -> Result<std::path::PathBuf>
             let report: Value = serde_json::from_slice(&bytes)
                 .with_context(|| format!("parse {}", src.display()))?;
             refuse_experiment_report(&report, &src)?;
-            let file = format!("{}.json", spec.id);
-            publish(&out_dir.join("datasets").join(&file), &bytes)?;
-            dataset_files.insert(file);
+            anyhow::ensure!(report.is_object(), "report");
+            let counts = &report["counts"];
+            let totals = catalog_counts(counts)?;
+            let panels = match report.get("panels") {
+                None => &[][..],
+                Some(Value::Array(rows)) => rows.as_slice(),
+                Some(_) => anyhow::bail!("panels"),
+            };
+            let displays = panels
+                .iter()
+                .map(|p| Ok((p, panel_display(p, &totals)?)))
+                .collect::<Result<Vec<_>>>()?;
+            dataset_files.stage(file, &bytes)?;
             reported += 1;
             let splits = report["splits"].as_array().cloned().unwrap_or_default();
             let scheme = |name: &str| splits.iter().find(|s| s["scheme"] == name);
             let learners = learner_rows(&report["splits"]);
             let best = best_learner(&learners);
-            let counts = &report["counts"];
-            report_ks.insert(counts["k"].as_u64());
-            let panels: Vec<(String, Lite)> = report["panels"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .map(|p| {
-                            (
-                                p["id"].as_str().unwrap_or("").to_string(),
-                                lite(&p["metrics"]),
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            report_ks.insert(totals.k);
+            let panels = displays
+                .iter()
+                .map(|(p, display)| (p["id"].as_str().unwrap_or("").to_string(), display.metrics))
+                .collect();
             if let Some((b, _)) = best {
                 let best_model_counts = learner_row(scheme("random"), &b.learner)
                     .and_then(|l| Confusion::deserialize(&l["metrics"]).ok());
-                for p in report["panels"].as_array().into_iter().flatten() {
+                for (p, display) in displays {
                     panel_rows.push(PanelSummaryRow {
                         panel: p["id"].as_str().unwrap_or("").into(),
                         name: p["name"].as_str().unwrap_or("").into(),
                         dataset: spec.id.clone(),
                         species: spec.species.clone(),
                         antibiotic: spec.antibiotic.clone(),
-                        metrics: lite(&p["metrics"]),
+                        metrics: display.metrics,
                         best_model: b.random.unwrap(),
                         best_learner: b.learner.clone(),
-                        counts: Confusion::deserialize(&p["metrics"]).ok(),
+                        counts: display.counts,
                         best_model_counts,
-                        no_call: NoCall::deserialize(&p["no_call"]).ok(),
+                        no_call: display.no_call,
                     });
                 }
             }
@@ -943,15 +1224,11 @@ pub fn build(layout: &Layout, legacy_kover: &Path) -> Result<std::path::PathBuf>
                 species_slug: slug.clone(),
                 antibiotic: spec.antibiotic.clone(),
                 drug_class: spec.drug_class.clone(),
-                n: counts["samples"].as_u64().unwrap_or(0) as usize,
-                n_resistant: counts["resistant"].as_u64().unwrap_or(0) as usize,
-                labels_from_mic: counts["labels_from_mic"].as_u64().unwrap_or(0) as usize,
-                labels_from_mic_excluded: counts["labels_from_mic_excluded"]
-                    .as_u64()
-                    .map(|n| n as usize),
-                min_class: counts["min_class"]
-                    .as_u64()
-                    .map_or_else(crate::curate::unrecorded_min_class, |n| n as usize),
+                n: totals.samples,
+                n_resistant: totals.resistant,
+                labels_from_mic: totals.labels_from_mic,
+                labels_from_mic_excluded: totals.labels_from_mic_excluded,
+                min_class: totals.min_class.unwrap_or_else(crate::curate::unrecorded_min_class),
                 evaluation: report.get("evaluation").cloned().unwrap_or_else(|| {
                     serde_json::json!({
                         "revision": 0,
@@ -959,8 +1236,8 @@ pub fn build(layout: &Layout, legacy_kover: &Path) -> Result<std::path::PathBuf>
                         "reasons": ["This report predates the evaluation audit; its metrics are provisional and must be recomputed."]
                     })
                 }),
-                features: counts["features"].as_u64().unwrap_or(0) as usize,
-                lineages: counts["lineages"].as_u64().unwrap_or(0) as usize,
+                features: totals.features,
+                lineages: totals.lineages,
                 best_learner: best.map(|(b, _)| b.learner.clone()),
                 best_random: best.map(|(_, ba)| ba),
                 best_lineage: best
@@ -1009,7 +1286,7 @@ pub fn build(layout: &Layout, legacy_kover: &Path) -> Result<std::path::PathBuf>
         evaluation_revision: crate::analysis::EVALUATION_REVISION,
         rule_text_version: RULE_TEXT_VERSION,
         k: match report_ks.len() {
-            1 => report_ks.pop_first().flatten().map(|k| k as usize),
+            1 => report_ks.pop_first().flatten(),
             _ => None,
         },
         amr_records: records.len(),
@@ -1083,34 +1360,63 @@ pub fn build(layout: &Layout, legacy_kover: &Path) -> Result<std::path::PathBuf>
         "breakpoints": breakpoints,
         "drug_names": drug_names["names"],
     });
-    publish(&out_dir.join("corpus.json"), &serde_json::to_vec(&corpus)?)?;
-    // The manifest advertises datasets only after their files are published.
-    publish(&out_dir.join("index.json"), &serde_json::to_vec(&manifest)?)?;
-    // An earlier build's file for a dataset or species this build left out
-    // copies a result or structure that is gone, such as the result `grm
-    // learn` removes when a cohort falls below its class minimum.
-    prune(&out_dir.join("datasets"), &dataset_files)?;
-    prune(&out_dir.join("species"), &species_files)?;
+    root.stage("corpus.json".into(), &serde_json::to_vec(&corpus)?)?;
+    root.stage("index.json".into(), &serde_json::to_vec(&manifest)?)?;
+    publish_batch(&dataset_files, &species_files, &root)?;
     Ok(out_dir)
 }
 
-/// Removes each `*.json` file in `dir` that `keep` does not name. Pending
-/// writes (`*.tmp`) and other files stay.
-fn prune(dir: &Path, keep: &BTreeSet<String>) -> Result<()> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e).with_context(|| format!("read {}", dir.display())),
-    };
-    for entry in entries {
+/// Preflight the entire batch under the build lock. Each rename is atomic,
+/// but a crash or I/O failure during installation can still split a batch.
+fn publish_batch(datasets: &StagedDir, species: &StagedDir, root: &StagedDir) -> Result<()> {
+    for required in ["index.json", "corpus.json"] {
+        anyhow::ensure!(root.files.contains_key(required), "missing {required}");
+    }
+    for dir in [datasets, species, root] {
+        dir.check()?;
+    }
+    for dir in [datasets, species] {
+        prune(dir, false)?;
+    }
+    for dir in [datasets, species] {
+        for name in dir.files.keys() {
+            dir.install(name)?;
+        }
+    }
+    root.install("corpus.json")?;
+    for dir in [datasets, species] {
+        prune(dir, true)?;
+    }
+    root.install("index.json")
+}
+
+/// Scan twice to check stale targets before publishing without retaining a
+/// potentially unbounded list of stale names. Ignore pending and non-JSON files.
+fn prune(dir: &StagedDir, remove: bool) -> Result<()> {
+    for entry in std::fs::read_dir(&dir.dest)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name
-            .to_str()
-            .is_some_and(|n| n.ends_with(".json") && !keep.contains(n))
+        if name.as_encoded_bytes().ends_with(b".json")
+            && !name.to_str().is_some_and(|n| dir.files.contains_key(n))
         {
-            std::fs::remove_file(entry.path())
-                .with_context(|| format!("remove {}", entry.path().display()))?;
+            // A different spelling may still resolve to a file in the batch
+            // on a case-insensitive filesystem. Refuse before any rename.
+            if !remove {
+                anyhow::ensure!(
+                    !dir.pending.join(&name).try_exists()?,
+                    "ambiguous output {}",
+                    entry.path().display()
+                );
+            }
+            anyhow::ensure!(
+                entry.file_type()?.is_file(),
+                "cannot prune non-file {}",
+                entry.path().display()
+            );
+            if remove {
+                std::fs::remove_file(entry.path())
+                    .with_context(|| format!("remove {}", entry.path().display()))?;
+            }
         }
     }
     Ok(())
@@ -1385,6 +1691,170 @@ mod tests {
     }
 
     #[test]
+    fn staging_rejects_aliases_and_keeps_unowned_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stale = tmp.path().join(format!(".report-{}-0", std::process::id()));
+        std::fs::create_dir(&stale).unwrap();
+        let mut stage = StagedDir::new(tmp.path()).unwrap();
+        for bad in [
+            "../x.json",
+            r"..\x.json",
+            "C:x.json",
+            "x:stream.json",
+            "nul.json",
+            "CoM1.json",
+            "a.json.",
+        ] {
+            assert!(stage.stage(bad.into(), b"x").is_err());
+        }
+        let other = stage.pending.join("other.json");
+        std::fs::write(&other, b"keep").unwrap();
+        assert!(stage.stage("other.json".into(), b"x").is_err());
+        stage.stage("a.json".into(), b"one").unwrap();
+        assert!(stage.stage("a.json".into(), b"two").is_err());
+        stage.stage("done.json".into(), b"one").unwrap();
+        stage.install("done.json").unwrap();
+        let reused = stage.pending.join("done.json");
+        std::fs::write(&reused, b"keep").unwrap();
+        let mine = stage.pending.join("a.json");
+        drop(stage);
+        assert!(stale.is_dir());
+        assert!(!mine.exists());
+        assert_eq!(std::fs::read(reused).unwrap(), b"keep");
+        assert_eq!(std::fs::read(other).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn publication_leaves_existing_temporary_files_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("a.json");
+        let pending = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        std::fs::write(&pending, b"keep").unwrap();
+        assert!(publish(&path, b"new").is_err());
+        assert_eq!(std::fs::read(pending).unwrap(), b"keep");
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_refuses_linked_targets_and_stale_links() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = Layout::new(tmp.path());
+        let k = tmp.path().join("kover.json");
+        let row = |n| serde_json::json!({"counts":{"samples":7,"resistant":n}});
+        write_reports(&layout, &[("a", row(1))]);
+        let out = build(&layout, &k).unwrap();
+        let first = out.join("datasets/escherichia_coli__a.json");
+        let old = std::fs::read(&first).unwrap();
+        write_reports(&layout, &[("a", row(2))]);
+        let target = tmp.path().join("keep");
+        std::fs::write(&target, b"keep").unwrap();
+        for link in [out.join("species/stale.json"), out.join("index.json")] {
+            if link.exists() {
+                std::fs::remove_file(&link).unwrap();
+            }
+            symlink(&target, &link).unwrap();
+            assert!(publish(&link, b"bad").is_err());
+            assert!(build(&layout, &k).is_err());
+            assert!(link.is_symlink());
+            assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+            assert_eq!(std::fs::read(&first).unwrap(), old);
+            std::fs::remove_file(link).unwrap();
+        }
+    }
+
+    #[test]
+    fn rejected_second_report_preserves_the_whole_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path());
+        let kover = dir.path().join("kover.json");
+        let row = |n| serde_json::json!({"counts":{"samples":7,"resistant":n}});
+        write_reports(&layout, &[("a", row(1)), ("b", row(2))]);
+        let out = build(&layout, &kover).unwrap();
+        let paths = [
+            "datasets/escherichia_coli__a.json",
+            "datasets/escherichia_coli__b.json",
+            "index.json",
+            "corpus.json",
+            "species/old.json",
+            "datasets/old.json",
+        ];
+        for path in &paths[3..] {
+            std::fs::write(out.join(path), b"{}").unwrap();
+        }
+        let snapshot = || paths.map(|p| std::fs::read(out.join(p)).unwrap());
+        let old = snapshot();
+        let mut bad = row(4);
+        bad["panels"] = serde_json::json!([{"metrics":{"n":2}}]);
+        write_reports(&layout, &[("a", row(3)), ("b", bad)]);
+        assert!(build(&layout, &kover).is_err());
+        assert_eq!(snapshot(), old);
+        write_reports(&layout, &[("a", row(3)), ("b", row(4))]);
+        build(&layout, &kover).unwrap();
+        for (path, n) in paths.iter().zip([3, 4]) {
+            assert_eq!(
+                std::fs::read(out.join(path)).unwrap(),
+                serde_json::to_vec(&row(n)).unwrap()
+            );
+        }
+        for i in [2, 3] {
+            assert_ne!(std::fs::read(out.join(paths[i])).unwrap(), old[i]);
+        }
+        for path in &paths[4..] {
+            assert!(!out.join(path).exists());
+        }
+    }
+
+    #[test]
+    fn batch_checks_late_targets_and_staged_files_before_installing() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path();
+        let index = out.join("index.json");
+        let first = out.join("datasets/a.json");
+        let second = out.join("species/b.json");
+        {
+            let mut datasets = StagedDir::new(&out.join("datasets")).unwrap();
+            let mut species = StagedDir::new(&out.join("species")).unwrap();
+            let mut root = StagedDir::new(out).unwrap();
+            for path in [&first, &second] {
+                std::fs::write(path, b"old").unwrap();
+            }
+            datasets.stage("a.json".into(), b"new").unwrap();
+            species.stage("b.json".into(), b"new").unwrap();
+            root.stage("corpus.json".into(), b"new").unwrap();
+            assert!(publish_batch(&datasets, &species, &root).is_err());
+            assert_eq!(std::fs::read(&first).unwrap(), b"old");
+            root.stage("index.json".into(), b"new").unwrap();
+            let rejected = || {
+                assert!(publish_batch(&datasets, &species, &root).is_err());
+                for path in [&first, &second] {
+                    assert_eq!(std::fs::read(path).unwrap(), b"old");
+                }
+                assert!(!out.join("corpus.json").exists());
+            };
+            std::fs::create_dir(&index).unwrap();
+            rejected();
+            std::fs::remove_dir(&index).unwrap();
+            std::fs::write(&index, b"old").unwrap();
+            let staged = root.pending.join("index.json");
+            std::fs::write(&staged, b"").unwrap();
+            rejected();
+            std::fs::remove_file(staged).unwrap();
+            rejected();
+            assert_eq!(std::fs::read(index).unwrap(), b"old");
+        }
+        for path in [out.to_owned(), out.join("datasets"), out.join("species")] {
+            assert!(std::fs::read_dir(path).unwrap().all(|e| {
+                !e.unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".report-")
+            }));
+        }
+    }
+
+    #[test]
     fn unreadable_result_preserves_the_published_file_and_manifest() {
         let dir = tempfile::tempdir().unwrap();
         let layout = Layout::new(dir.path());
@@ -1469,8 +1939,7 @@ mod tests {
         let out = layout.root.join("report");
         std::fs::create_dir_all(&out).unwrap();
         // The lock a running build holds on the report directory.
-        let running = std::fs::File::open(&out).unwrap();
-        running.lock().unwrap();
+        let running = report_lock(&out).unwrap();
         let (done, finished) = std::sync::mpsc::channel();
         let kover = dir.path().join("kover.json");
         let waiting = std::thread::spawn({
@@ -1567,6 +2036,200 @@ mod tests {
             panel["metrics"]["sensitivity"].as_f64().unwrap(),
             count("tp") as f64 / (count("tp") + count("fn")) as f64
         );
+    }
+
+    #[test]
+    fn panel_rates_preserve_zero_and_boundaries() {
+        let m = panel_lite(&serde_json::json!({
+            "sensitivity": 1, "specificity": 0.25, "vme": null, "me": 0, "auroc": 1.01
+        }));
+        assert_eq!(m.sensitivity, Some(1.0));
+        assert_eq!(m.specificity, Some(0.25));
+        assert_eq!(m.me, Some(0.0));
+        assert_eq!(m.vme, None);
+        assert_eq!(m.balanced_accuracy, None);
+        assert_eq!(m.auroc, None);
+        for bad in serde_json::json!([null, false, "0", -0.01, 1.01, f64::INFINITY, f64::NAN])
+            .as_array()
+            .unwrap()
+        {
+            assert_eq!(panel_lite(&serde_json::json!({"me": bad})).me, None);
+        }
+    }
+
+    #[test]
+    fn catalog_counts_distinguish_omissions_and_invalid_values() {
+        let mut c = serde_json::json!({"samples": 0, "resistant": 0, "features": 0});
+        let t = catalog_counts(&c).unwrap();
+        assert_eq!(t.features, Some(0));
+        assert_eq!(t.lineages, None);
+        for key in [
+            "features",
+            "labels_from_mic",
+            "labels_from_mic_excluded",
+            "lineages",
+            "min_class",
+            "k",
+            "samples",
+            "resistant",
+        ] {
+            let mut bad = c.clone();
+            bad[key] = "private".into();
+            assert_eq!(
+                catalog_counts(&bad).err().unwrap().to_string(),
+                format!("counts.{key}")
+            );
+        }
+        c["resistant"] = 1.into();
+        assert!(catalog_counts(&c).is_err());
+        c["resistant"] = (-1).into();
+        assert!(catalog_counts(&c).is_err());
+    }
+
+    #[test]
+    fn catalog_checks_recorded_susceptible() {
+        use serde_json::json;
+        for s in [json!(99), json!(1), json!("hidden"), Value::Null] {
+            let counts = json!({"samples":7,"resistant":5,"susceptible":s});
+            assert_eq!(
+                catalog_counts(&counts).err().unwrap().to_string(),
+                "counts.susceptible"
+            );
+        }
+        assert!(
+            catalog_counts(
+                &json!({"samples":7,"resistant":5,"susceptible":2,"labels_from_mic_excluded":9})
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn complete_panel_cells_account_for_each_class() {
+        use serde_json::json;
+        let totals = catalog_counts(&json!({"samples":7,"resistant":5})).unwrap();
+        let mut p = json!({"no_call":{"resistant":2,"susceptible":0}});
+        for (n, tp, tn) in [(7, 2, 1), (5, 1, 1), (4, 1, 1), (4, 2, 0), (5, 1, 2)] {
+            p["metrics"] = json!({"n":n,"tp":tp,"fn":1,"tn":tn,"fp":1});
+            assert_eq!(
+                panel_display(&p, &totals).err().unwrap().to_string(),
+                "panels.metrics.counts"
+            );
+        }
+        p["metrics"] = json!({"n":0,"tp":0,"fn":0,"tn":0,"fp":0});
+        p["no_call"] = json!({"resistant":5,"susceptible":2});
+        assert_eq!(panel_display(&p, &totals).unwrap().counts.unwrap().n, 0);
+        p.as_object_mut().unwrap().remove("no_call");
+        assert!(panel_display(&p, &totals).is_err());
+        p["metrics"] = json!({"n":7,"tp":4,"fn":1,"tn":1,"fp":1});
+        assert!(panel_display(&p, &totals).is_ok());
+    }
+
+    #[test]
+    fn malformed_display_containers_report_only_fields() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path());
+        let kover = dir.path().join("kover.json");
+        let counts = json!({"samples":7,"resistant":5});
+        for (report, field) in [
+            (json!([]), "report"),
+            (json!({"counts":[]}), "counts"),
+            (json!({"counts":counts,"panels":{"hidden":1}}), "panels"),
+            (json!({"counts":counts,"panels":null}), "panels"),
+            (json!({"counts":counts,"panels":[null]}), "panels"),
+            (
+                json!({"counts":counts,"panels":[{"id":"hidden","metrics":[1,2]}]}),
+                "panels.metrics",
+            ),
+            (
+                json!({"counts":counts,"panels":[{"metrics":null}]}),
+                "panels.metrics",
+            ),
+            (
+                json!({"counts":counts,"panels":[{"no_call":[1,2]}]}),
+                "panels.no_call",
+            ),
+            (
+                json!({"counts":counts,"panels":[{"no_call":{"resistant":1}}]}),
+                "panels.no_call",
+            ),
+            (
+                json!({"counts":counts,"panels":[{"metrics":{"n":"hidden"}}]}),
+                "panels.metrics.counts",
+            ),
+        ] {
+            write_reports(&layout, &[("fixture", report)]);
+            assert_eq!(format!("{:#}", build(&layout, &kover).unwrap_err()), field);
+        }
+    }
+
+    #[test]
+    fn panel_counts_allow_deferrals_and_reject_invalid_groups() {
+        let totals = catalog_counts(&serde_json::json!({"samples": 3, "resistant": 2})).unwrap();
+        let mut p = serde_json::json!({"metrics": {}, "no_call": null});
+        assert!(panel_display(&p, &totals).unwrap().counts.is_none());
+        p["no_call"] = serde_json::json!({"resistant": 1, "susceptible": 0});
+        p["metrics"] = serde_json::json!({"n": 2, "tp": 1, "tn": 1, "fp": 0, "fn": 0});
+        assert_eq!(panel_display(&p, &totals).unwrap().counts.unwrap().n, 2);
+        for bad in [
+            serde_json::json!({"n": 3, "tp": 1, "tn": 1, "fp": 0, "fn": 0}),
+            serde_json::json!({"n": 1}),
+            serde_json::json!({"n": 1, "tp": 1, "tn": 1, "fp": 0, "fn": 0}),
+            serde_json::json!({"n": 2, "tp": usize::MAX, "tn": 1, "fp": 0, "fn": 0}),
+        ] {
+            p["metrics"] = bad;
+            assert!(panel_display(&p, &totals).is_err());
+        }
+        p["metrics"] = serde_json::json!({});
+        p["no_call"] = serde_json::json!({"resistant": "private"});
+        assert_eq!(
+            panel_display(&p, &totals).err().unwrap().to_string(),
+            "panels.no_call"
+        );
+    }
+
+    #[test]
+    fn both_panel_views_keep_unavailable_rates_and_legacy_omissions() {
+        let report = serde_json::json!({
+            "counts": {"samples": 7, "resistant": 3},
+            "splits": [{"scheme": "random", "learners": [{"learner": "rf", "metrics": {"balanced_accuracy": 0.75}}]}],
+            "panels": [{"id": "test", "metrics": {"vme": null, "me": 0, "sensitivity": "bad", "specificity": -1}}]
+        });
+        let index = built_index(&[("meropenem", report)]);
+        let row = &index["datasets"][0];
+        let m = &row["panels"][0][1];
+        assert_eq!(m, &index["panels"][0]["metrics"]);
+        assert_eq!(
+            m,
+            &serde_json::json!({"vme": null, "me": 0.0, "balanced_accuracy": null,
+            "sensitivity": null, "specificity": null, "auroc": null})
+        );
+        for key in ["features", "lineages", "labels_from_mic"] {
+            assert!(row.get(key).is_none());
+        }
+    }
+
+    #[test]
+    fn invalid_counts_preserve_previous_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path());
+        let kover = dir.path().join("kover.json");
+        let report = serde_json::json!({"counts": {"samples": 7, "resistant": 3}});
+        write_reports(&layout, &[("meropenem", report)]);
+        let out = build(&layout, &kover).unwrap();
+        let file = "escherichia_coli__meropenem.json";
+        let published = out.join("datasets").join(file);
+        let previous = std::fs::read(&published).unwrap();
+        let manifest = std::fs::read(out.join("index.json")).unwrap();
+        let source = layout.results_dir("escherichia_coli").join(file);
+        std::fs::write(source, br#"{"counts":{"samples":1,"resistant":2}}"#).unwrap();
+        assert_eq!(
+            build(&layout, &kover).unwrap_err().to_string(),
+            "counts.resistant"
+        );
+        assert_eq!(std::fs::read(published).unwrap(), previous);
+        assert_eq!(std::fs::read(out.join("index.json")).unwrap(), manifest);
     }
 
     #[test]

@@ -574,7 +574,7 @@ const buildDataset = (spec: SpeciesSpec, drug: DrugSpec, genomes: Genome[], rand
           })
           .sort((a, b) => b.n_resistant + b.n_susceptible - (a.n_resistant + a.n_susceptible));
 
-  const panels: PanelResult[] = drug.panels.map((pid) => {
+  const panels: (PanelResult & { metrics: BinaryMetrics })[] = drug.panels.map((pid) => {
     const def = PANEL_DEFS[pid]!;
     const found = groupsOf.map((gs) => gs.filter((g) => def.targets.includes(g) || def.targets.includes(GROUPS[g]!.family)));
     const detected = new Map<string, [number, number]>();

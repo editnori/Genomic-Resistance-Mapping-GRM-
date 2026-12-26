@@ -54,6 +54,23 @@ const checkAudit = (v: unknown, where: string): void => {
   );
 };
 
+const count = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+
+const checkPanel = (source: "index" | "detail", raw: unknown, cells: unknown, r: number, s: number, where: string) => {
+  const x = raw ?? { resistant: 0, susceptible: 0 };
+  need(isObj(x) && count(x.resistant) && count(x.susceptible) && x.resistant <= r && x.susceptible <= s,
+    `${where}: no_call should give whole counts within each class`);
+  if (cells === undefined) return;
+  need(isObj(cells), `${where}: counts should be an object`);
+  const { n, tp, tn, fp, fn } = cells;
+  // Legacy indexes may describe a subgroup with unexplained gaps. Detail
+  // cells must cover the whole class after recorded deferrals.
+  const fits = (called: number, available: number) => source === "index" ? called <= available : called === available;
+  need(count(n) && count(tp) && count(tn) && count(fp) && count(fn)
+    && fits(tp + fn, r - x.resistant) && fits(tn + fp, s - x.susceptible) && n === tp + fn + tn + fp,
+    `${where}: panel coverage does not add up to n and the class totals`);
+};
+
 const checkNoCall = (v: unknown, where: string): void => {
   if (v === undefined) return;
   need(isObj(v) && typeof v.resistant === "number" && typeof v.susceptible === "number", `${where}: no_call should be {resistant, susceptible}`);
@@ -63,7 +80,7 @@ const checkNoCall = (v: unknown, where: string): void => {
 const checkCounts = (o: Obj, keys: readonly string[], where: string): void => {
   keys.forEach((key) => {
     const v = o[key];
-    need(v === undefined || (typeof v === "number" && Number.isInteger(v) && v >= 0), `${where}: "${key}" should be a whole number when present`);
+    need(v === undefined || (typeof v === "number" && Number.isSafeInteger(v) && v >= 0), `${where}: "${key}" should be a whole number when present`);
   });
 };
 
@@ -113,12 +130,13 @@ export function parseManifest(raw: unknown): Manifest {
     "index.json",
   );
   need(o.k === null || typeof o.k === "number", 'index.json: "k" should be a number or null');
-  const winners = new Map<unknown, unknown>();
+  const datasetsById = new Map<unknown, Obj>();
   (o.datasets as unknown[]).forEach((d, i) => {
     const where = `index.json datasets[${i}]`;
     need(isObj(d), `index.json: datasets[${i}] should be an object`);
     fields(d, { id: "string", species: "string", species_slug: "string", antibiotic: "string", drug_class: "string", n: "number", n_resistant: "number", learners: "array", scm_rules: "array", panels: "array" }, where);
-    checkCounts(d, OPTIONAL_COUNTS, where);
+    const metadata = ["min_class", "features", "lineages", "labels_from_mic", "labels_from_mic_excluded"];
+    checkCounts(d, metadata.filter((key) => d[key] !== null), where);
     need(d.best_random === null || typeof d.best_random === "number", `${where}: best_random should be a number or null`);
     need(d.best_learner === null || typeof d.best_learner === "string", `${where}: best_learner should be a learner or null`);
     need((d.best_learner === null) === (d.best_random === null), `${where}: best_learner and best_random should both be null only when no learner has full coverage`);
@@ -140,15 +158,17 @@ export function parseManifest(raw: unknown): Manifest {
         `${where}: best learner ${String(d.best_learner)} should be scored on every isolate and score best_random on random splits`,
       );
     }
-    winners.set(d.id, d.best_learner);
+    datasetsById.set(d.id, d);
     checkAudit(d.evaluation, where);
   });
   (o.panels as unknown[]).forEach((p, i) => {
     need(isObj(p), `index.json: panels[${i}] should be an object`);
     fields(p, { panel: "string", dataset: "string", metrics: "object", best_model: "object", best_learner: "string" }, `index.json panels[${i}]`);
     // report.rs writes panel rows only beside a best learner, and names it.
-    need(winners.get(p.dataset) === p.best_learner, `index.json panels[${i}]: best_learner ${String(p.best_learner)} is not the best learner of ${String(p.dataset)}`);
-    checkNoCall(p.no_call, `index.json panels[${i}]`);
+    const d = datasetsById.get(p.dataset);
+    need(d !== undefined && d.best_learner === p.best_learner, `index.json panels[${i}]: best_learner ${String(p.best_learner)} is not the best learner of ${String(p.dataset)}`);
+    need(count(d.n) && count(d.n_resistant) && d.n_resistant <= d.n, `index.json panels[${i}]: invalid class totals`);
+    checkPanel("index", p.no_call, p.counts, d.n_resistant, d.n - d.n_resistant, `index.json panels[${i}]`);
   });
   checkList(o, "unsupported_panels", { panel: "string", name: "string", dataset: "string", reason: "string" }, "index.json");
   return o as unknown as Manifest;
@@ -192,7 +212,11 @@ export function parseDataset(raw: unknown): DatasetReport {
   checkAudit(o.evaluation, "dataset report");
   need(o.eval_config === undefined || isObj(o.eval_config), "dataset report: eval_config should be an object");
   const n = (o.samples as unknown[]).length;
-  const counts = o.counts as Obj;
+  const counts = { ...(o.counts as Obj) };
+  need(count(counts.resistant) && counts.resistant <= n, "dataset report: invalid resistant count");
+  const r = counts.resistant;
+  if (counts.susceptible === undefined) counts.susceptible = n - r;
+  need(counts.susceptible === n - r, "dataset report: inconsistent susceptible count");
   need(counts.samples === n, `dataset report: counts.samples is ${String(counts.samples)} but ${n} samples are listed`);
   const resistant = (o.samples as unknown[]).map((s) => isObj(s) && s.resistant === true);
   (o.splits as unknown[]).forEach((s, i) => {
@@ -252,24 +276,27 @@ export function parseDataset(raw: unknown): DatasetReport {
   });
   const models = o.models as Obj;
   need(isObj(models.scm) && isObj(models.cart), "dataset report: models lacks scm or cart");
-  checkCounts(counts, OPTIONAL_COUNTS, "dataset report counts");
+  checkCounts(counts, [...OPTIONAL_COUNTS, "labels_from_mic", "features", "patterns", "kmers", "lineages", "min_support", "k"], "dataset report counts");
   const min = counts.min_class as number | undefined;
   need(
     min === undefined || ((counts.resistant as number) >= min && (counts.susceptible as number) >= min),
     `dataset report: a class has fewer isolates than its class minimum of ${String(min)} (${String(counts.resistant)} resistant, ${String(counts.susceptible)} susceptible)`,
   );
-  (o.panels as unknown[]).forEach((p, i) => {
-    if (!isObj(p) || p.no_call === undefined) return;
-    checkNoCall(p.no_call, `dataset report: panels[${i}]`);
-    const m = p.metrics as Record<string, number>;
-    const x = p.no_call as Record<string, number>;
-    need(
-      isObj(p.metrics) && m.tp! + m.fn! + x.resistant! === counts.resistant && m.tn! + m.fp! + x.susceptible! === counts.susceptible,
-      `dataset report: panels[${i}] scores ${String(m.n)} isolates and gives no call for ${x.resistant! + x.susceptible!}, which does not add up to ${String(counts.resistant)} resistant and ${String(counts.susceptible)} susceptible isolates`,
-    );
+  const panels = (o.panels as unknown[]).map((p, i) => {
+    const where = `dataset report: panels[${i}]`;
+    need(isObj(p), `${where}: expected a panel object`);
+    fields(p, { id: "string", name: "string" }, where);
+    need(p.mirrors == null || typeof p.mirrors === "string", `${where}: invalid mirrors annotation`);
+    const m = p.metrics === undefined ? {} : p.metrics;
+    need(isObj(m), `${where}: metrics should be an object`);
+    const exact = ["n", "tp", "tn", "fp", "fn"].some((key) => key in m);
+    checkPanel("detail", p.no_call, exact ? m : undefined, r, n - r, where);
+    need(p.detected == null || (Array.isArray(p.detected) && p.detected.every((a) =>
+      Array.isArray(a) && typeof a[0] === "string" && count(a[1]) && count(a[2]))), `${where}: invalid detected annotations`);
+    return { ...p, metrics: m, no_call: p.no_call ?? undefined, detected: p.detected ?? undefined };
   });
   checkList(o, "unsupported_assays", { id: "string", name: "string", mirrors: "string", reason: "string" }, "dataset report");
-  return o as unknown as DatasetReport;
+  return { ...o, counts, panels } as unknown as DatasetReport;
 }
 
 const SELECTIVE_CATEGORIES: readonly SelectiveCategory[] = ["A1", "A2", "B", "C", "D1", "D2", "no_lineage"];

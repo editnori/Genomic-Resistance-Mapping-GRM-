@@ -47,7 +47,9 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(payload["schema_version"], 1)
         self.assertEqual(payload["release"], dict(
             revision=14, reports=274, scored=268, nominal=6, passed=0, failed=239,
-            undecided=29, pairs=1063628, conflicts=3823, record_ceiling=1232660))
+            undecided=29, without_lineage=6, missed_both=144,
+            missed_vme_only=89, missed_me_only=6,
+            pairs=1063628, conflicts=3823, record_ceiling=1232660))
         text = self.success(*args)
         for phrase in ("268 of 274", "6 reports met", "0 confirmed passes", "239 failed",
                        "29 undecided", "0.36%", "same population", "independent retests"):
@@ -57,6 +59,10 @@ class ReportTests(unittest.TestCase):
         self.assertNotRegex(html.lower(), r"<(script|form|input|iframe|link|img)|https?:|url\s*\(|@import|\son\w+=")
         self.assertIn("268 of 274", html)
         self.assertIn("0.36%", html)
+        for output in (text, html):
+            self.assertIn("Reports without a lineage result: 6", output)
+            self.assertIn("both 144, VME only 89, ME only 6", output)
+            self.assertIn("The other limit may be met or undecided", output)
         return payload["repeats"], text, html
 
     def test_default(self):

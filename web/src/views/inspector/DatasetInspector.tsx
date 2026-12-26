@@ -126,9 +126,9 @@ export const settingRows = (c: EvalConfig): { label: string; value: string }[] =
 /** The header's MIC-label count: the labels left out when the report counts
  *  them, the samples labeled from MIC in a report from before the audit. */
 const micLabelWords = (row: CatalogRow): string =>
-  row.labels_from_mic_excluded !== undefined
+  row.labels_from_mic_excluded != null
     ? ` · ${plural(row.labels_from_mic_excluded, "MIC-inferred label")} left out`
-    : row.labels_from_mic > 0
+    : row.labels_from_mic != null && row.labels_from_mic > 0
       ? ` · ${int(row.labels_from_mic)} labels inferred from MIC`
       : "";
 
@@ -138,7 +138,8 @@ const MethodFold = ({ r, current }: { r: DatasetReport; current?: number }) => {
   const random = splitOf(r, "random");
   const lineage = splitOf(r, "lineage");
   // Reports from before the evaluation audit trained on MIC-inferred labels.
-  const legacy = c.labels_from_mic > 0;
+  const legacy = c.labels_from_mic !== undefined && c.labels_from_mic > 0;
+  const recorded = (v?: number) => v === undefined ? "Not recorded" : int(v);
   const excluded = c.labels_from_mic_excluded;
   // Counted genomes with an R or S label for the drug: samples plus left out.
   const labeled = c.samples + (excluded ?? 0);
@@ -153,30 +154,30 @@ const MethodFold = ({ r, current }: { r: DatasetReport; current?: number }) => {
             label: "Class minimum",
             value: `${int(minimum)} resistant and ${int(minimum)} susceptible isolates${legacy ? "" : " with a reported call"}`,
           },
-          legacy
-            ? { label: "Samples labeled from MIC", value: `${int(c.labels_from_mic)} of ${int(c.samples)} (${pct(c.labels_from_mic / Math.max(c.samples, 1))})` }
+          legacy && c.labels_from_mic !== undefined
+            ? { label: "Samples labeled from MIC", value: `${int(c.labels_from_mic)} of ${int(c.samples)} (${pct(c.samples > 0 ? c.labels_from_mic / c.samples : null)})` }
             : {
                 label: "MIC-inferred labels left out",
                 value:
                   excluded === undefined
                     ? "Not recorded in this report"
-                    : `${int(excluded)} of the ${int(labeled)} counted genomes with a resistant or susceptible label (${pct(excluded / Math.max(labeled, 1))})`,
+                    : `${int(excluded)} of the ${int(labeled)} counted genomes with a resistant or susceptible label (${pct(labeled > 0 ? excluded / labeled : null)})`,
               },
           {
             label: "Cohort breakpoint",
             value:
-              r.breakpoint === null
+              r.breakpoint === undefined ? "Not recorded" : r.breakpoint === null
                 ? "No inferred breakpoint; calls as reported"
                 : `Resistant above ${mgL(r.breakpoint.r_above)} mg/L, agreeing with ${pct(r.breakpoint.agreement)} of ${int(r.breakpoint.n)} reported calls; ${legacy ? "used to infer labels for isolates with an MIC but no call" : "it labels genomes with an MIC but no reported call, and this evaluation leaves those labels out"}`,
           },
-          { label: "Features", value: `${int(c.features)} presence patterns carried by at least ${int(c.min_support)} isolates` },
-          { label: "Patterns", value: int(c.patterns) },
-          { label: "K-mers", value: `${int(c.kmers)} (${c.k === undefined ? "k not recorded" : `k = ${c.k}`})` },
-          { label: "Lineages", value: `${int(c.lineages)} at Mash distance ${distance(r.lineage_threshold)}` },
+          { label: "Features", value: c.features === undefined || c.min_support === undefined ? recorded(c.features) : `${int(c.features)} presence patterns carried by at least ${int(c.min_support)} isolates` },
+          { label: "Patterns", value: recorded(c.patterns) },
+          { label: "K-mers", value: `${recorded(c.kmers)} (${c.k === undefined ? "k not recorded" : `k = ${c.k}`})` },
+          { label: "Lineages", value: c.lineages === undefined || !known(r.lineage_threshold) ? recorded(c.lineages) : `${int(c.lineages)} at Mash distance ${distance(r.lineage_threshold)}` },
           { label: "Random split", value: random === undefined ? `Not available: ${splitAbsence(r, "random")}` : `${random.folds} stratified folds` },
           { label: "Lineage split", value: lineage === undefined ? `Not available: ${splitAbsence(r, "lineage")}` : `${lineage.folds} folds over ${int(lineage.n_groups)} lineages` },
           ...(r.eval_config === undefined ? [{ label: "Learner settings", value: "Not saved with this report" }] : settingRows(r.eval_config)),
-          { label: "Run time", value: `${Math.round(r.seconds / 60)} minutes` },
+          { label: "Run time", value: known(r.seconds) ? `${Math.round(r.seconds / 60)} minutes` : "Not recorded" },
         ]}
       />
       <p className="type-note">
@@ -291,7 +292,7 @@ export const DatasetInspector = ({ id, manifest, nav }: { id: string; manifest: 
                   </>
                 ) : null}
                 <span>
-                  <ClassName drugClass={row.drug_class} /> · {int(row.n)} isolates, {int(row.n_resistant)} resistant · {plural(row.lineages, "lineage")}
+                  <ClassName drugClass={row.drug_class} /> · {int(row.n)} isolates, {int(row.n_resistant)} resistant · {row.lineages == null ? "Lineage count unavailable" : plural(row.lineages, "lineage")}
                   {micLabelWords(row)}
                 </span>
               </p>

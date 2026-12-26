@@ -11,7 +11,7 @@ python3 -I scripts/reporting-review/report.py --help
 
 The JSON object has `schema_version` set to `1` and two dictionaries, `release` for the published results and `repeats` for the repeat counts.
 
-Text and HTML show percentages to two decimal places. JSON gives integer counts and rates as fractions of one at Python floating-point precision. Missing measurements appear as `null`.
+Text and HTML show percentages to two decimal places. Rates strictly between 0% and 100% that round to either endpoint appear as `<0.01%` or `>99.99%`. JSON gives integer counts and rates as fractions of one at Python floating-point precision. Missing measurements appear as `null`.
 
 ## Reading the error limits
 
@@ -19,7 +19,11 @@ The [release screen](release-summary.md#the-error-limits) compares the very majo
 
 The interval check asks how much uncertainty remains. Both upper bounds of the exact 95% intervals must be at or below their limits to show that both rates meet them. If either lower bound exceeds its limit, the result misses at least one limit. All other results are undecided, even when both observed rates meet the limits. This research screen does not establish clinical suitability.
 
-The command reads published classification counts for the best learner on the lineage split. It does not recompute intervals. Of 274 reports, 268 had both rates available. Point estimates met both limits in 6/268 reports. The interval check divides the same 268 reports into three groups. It confirmed both limits in 0/268, showed a miss in 239/268 and left 29/268 undecided. The six point-estimate successes fall within the undecided group.
+The command reads published classification counts for the best learner on the lineage split. It does not recompute intervals. Of 274 reports, 268 had both rates available. Point estimates met both limits in 6/268 reports. The interval check divides the same 268 reports into three groups. It confirmed both limits in 0/268, showed a miss in 239/268 and left 29/268 undecided. The totals do not identify which reports appear in both the point and interval groups.
+
+The 6 reports without a lineage result (`release.without_lineage`) are outside the 268, separate from the 29 undecided. The 239 misses (`release.failed`) split into three groups. The published counts include 233 very major error (VME) misses and 150 major error (ME) misses. Adding them counts each double miss twice, so 233 + 150 − 239 gives 144 reports missing both limits (`missed_both`). Subtracting those 144 from each count leaves 89 VME only (`missed_vme_only`) and 6 ME only (`missed_me_only`). “Only” leaves the other limit unresolved in the totals. It could be met or undecided.
+
+These four additional integer fields belong to `release`. A zero means no reports in that group. A field absent from an older JSON report means the count is unavailable.
 
 ## Checking repeat counts
 

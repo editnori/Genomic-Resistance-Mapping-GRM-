@@ -52,7 +52,9 @@ describe("panel calls", () => {
     const u = unexplained(report, panel);
     expect(u.perSample).toBe(true);
     expect(u.missed).toBe(panel.metrics.fn);
-    u.features.forEach((f) => expect(f.inMissed).toBeLessThanOrEqual(u.missed));
+    const missed = u.missed;
+    if (missed === null) throw new Error("Expected exact fixture counts");
+    u.features.forEach((f) => expect(f.inMissed).toBeLessThanOrEqual(missed));
   });
 
   it("do not rebuild a probe assay, whose detected label is no catalog group", () => {

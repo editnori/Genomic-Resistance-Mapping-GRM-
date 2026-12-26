@@ -1,6 +1,9 @@
 """Standalone, script-free review of validated aggregate counts."""
 
 
+from html import escape
+
+
 _STYLE = """
 * {box-sizing:border-box}
 body {margin:0;color:var(--foreground,#1c292b);font:1rem/1.5 system-ui,sans-serif;
@@ -55,16 +58,32 @@ def _count(value):
     return f"{value:,}"
 
 
-def _percent(rate):
+def percentage(rate):
     if rate is None:
         return "Undefined"
     if type(rate) not in (int, float) or not 0 <= rate <= 1:
         raise ValueError("expected a rate between zero and one")
-    if 0 < rate < .00005:
-        return "&lt;0.01%"
-    if .99995 < rate < 1:
-        return "&gt;99.99%"
-    return f"{rate:.2%}"
+    rounded = f"{rate:.2%}"
+    if rate > 0 and rounded == "0.00%":
+        return "<0.01%"
+    if rate < 1 and rounded == "100.00%":
+        return ">99.99%"
+    return rounded
+
+
+def _percent(rate):
+    return escape(percentage(rate))
+
+
+def describe_misses(release):
+    """Describe interval misses, including for older version 1 payloads."""
+    keys = ("missed_both", "missed_vme_only", "missed_me_only")
+    if not any(key in release for key in keys):
+        return "The breakdown of interval misses is unavailable."
+    both, vme, me = (_count(release.get(key)) for key in keys)
+    return (f"Interval misses by limit: both {both}, VME only {vme}, ME only {me}. "
+            "“Only” means the interval showed a miss for one limit. "
+            "The other limit may be met or undecided.")
 
 
 def _outcomes(release):
@@ -165,12 +184,13 @@ def render_html(payload) -> str:
 <header><small>GRM · Revision {revision} · Research only</small>
 <h1>Genomic Resistance Mapping</h1>
 <p><strong>{scored} of {reports} reports</strong> had both error rates available.
-Reports outside this comparison: {excluded}.</p></header>
+Reports without a lineage result: {excluded}. These reports are outside the undecided count.</p></header>
 <section>
 <h2>Did the best learner meet both research limits on the lineage split?</h2>
-<p>The limits are 1.5% for very major errors and 3% for major errors.
+<p>The limits are 1.5% for very major errors (VME) and 3% for major errors (ME).
 The chart uses exact 95% intervals for the {scored} scored reports.</p>
 {_outcomes(release)}
+<p>{describe_misses(release)}</p>
 <p class="note"><strong>Point estimates alone met both limits in {nominal} reports.</strong>
 This count overlaps the chart categories. It leaves out uncertainty and cannot confirm a pass.</p>
 <details><summary>How uncertainty affects the result</summary>

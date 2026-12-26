@@ -250,3 +250,13 @@ describe("dataset inspector final rule beside test prediction", () => {
     expect(rfTip).not.toContain("Final model,");
   });
 });
+
+it("shows missing summary counts without substituting zero or losing the class total", async () => {
+  const id = "sparse-summary";
+  const { samples, resistant } = (report as unknown as DatasetReport).counts;
+  await mount(id, { ...report, id, counts: { samples, resistant } }, { ...manifest, datasets: [{ ...row, id }] });
+  const { text } = await readInspector();
+  expect(text).toContain(`${int(samples - resistant)} susceptible`);
+  for (const label of ["Features", "Patterns", "K-mers", "Lineages"]) expect(text).toContain(`${label}Not recorded`);
+  expect(text).not.toMatch(/NaN|undefined|Infinity/);
+});

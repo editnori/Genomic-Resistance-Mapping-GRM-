@@ -9,6 +9,7 @@ HERE = Path(__file__).resolve()
 SOURCE = HERE.parents[2] / "scripts" / "reporting-review"
 sys.path.insert(0, str(SOURCE))
 from repeat_counts import summarize_repeats
+from report import render_text
 from viewer import render_html
 
 
@@ -63,6 +64,23 @@ class ViewerTests(unittest.TestCase):
                        "cannot confirm a pass", "95% intervals"):
             self.assertIn(phrase, doc.text)
 
+    def test_missing_and_zero_breakdowns(self):
+        payload = fixture()
+        self.assertIn("breakdown of interval misses is unavailable", render_html(payload))
+        payload["release"].update(missed_both=2, missed_vme_only=0, missed_me_only=4)
+        self.assertIn("both 2, VME only 0, ME only 4", render_html(payload))
+        payload["release"]["missed_both"] = "<script>"
+        with self.assertRaises(ValueError):
+            render_html(payload)
+
+    def test_rounded_rates_preserve_nonzero_and_incomplete_counts(self):
+        for flags, expected in ((1, "<0.01%"), (39998, ">99.99%")):
+            payload = fixture()
+            payload["release"].update(pairs=40000, conflicts=flags, record_ceiling=80000)
+            payload["repeats"] = summarize_repeats(40000, flags, 80000)
+            self.assertIn(expected, render_text(payload))
+            self.assertIn(expected, Document(render_html(payload)).text)
+
     def test_bounds(self):
         doc = Document(render_html(fixture()))
         for phrase in ("2 of 12 pairs", "16.67%", "2 to 7", "28.57% to 100.00%",
@@ -86,8 +104,10 @@ class ViewerTests(unittest.TestCase):
             self.assertIn("No scored reports", doc.text)
             self.assertIn("repeat rate is undefined", doc.text)
             self.assertNotIn("÷ 0", doc.text)
+            self.assertIn("repeat rate is undefined", render_text(payload))
 
     def test_possible_zero_and_fixed_bounds(self):
+        self.assertIn("only when at least one pair repeats", render_text(fixture(0)))
         doc = Document(render_html(fixture(0)))
         self.assertIn("0 to 7", doc.text)
         self.assertIn("0 ÷ 1 = 0.00%", doc.text)

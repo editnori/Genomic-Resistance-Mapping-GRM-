@@ -11,11 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from release import read_release
 from repeat_counts import summarize_repeats
-from viewer import render_html
-
-
-def percentage(rate):
-    return "unavailable" if rate is None else f"{rate:.2%}"
+from viewer import describe_misses, percentage, render_html
 
 
 def render_text(payload):
@@ -24,9 +20,15 @@ def render_text(payload):
     lines = [
         f"Best learner, lineage split (revision {release['revision']})",
         f"Coverage: {release['scored']} of {release['reports']} reports scored.",
+        f"Reports without a lineage result: {release['reports'] - release['scored']}. "
+        "These reports are outside the undecided count.",
+        "Research limits: 1.5% for very major errors (VME) and 3% for major errors (ME).",
         f"{release['nominal']} reports met both limits by point estimate alone.",
         f"Exact 95% intervals: {release['passed']} confirmed passes, "
         f"{release['failed']} failed, and {release['undecided']} undecided among scored reports.",
+        "Both upper bounds must be at or below their limits to confirm a pass. "
+        "A lower bound above its limit shows a miss. Other scored reports are undecided.",
+        describe_misses(release),
         f"Conflicts: {repeats['conflicts']} of {repeats['pairs']} pairs "
         f"({percentage(repeats['all_pair_rate'])} across all pairs).",
         f"Record ceiling: {repeats['record_ceiling']}.",
@@ -35,17 +37,21 @@ def render_text(payload):
         lines.extend([
             "The release omits the repeat count. Bounds assume that every conflict requires repeated records.",
             f"Repeated pairs: {repeats['repeated_pairs_min']} to {repeats['repeated_pairs_max']}.",
-            "Conflict rate among repeated pairs (conditional bounds): "
-            f"{percentage(repeats['repeat_conflict_rate_min'])} to "
-            f"{percentage(repeats['repeat_conflict_rate_max'])}.",
         ])
     else:
-        lines.extend([
-            f"Supplied histogram: {repeats['retained_records']} retained records, "
-            f"{repeats['repeated_pairs']} repeated pairs.",
-            "Conflict rate among repeated pairs (from supplied counts): "
-            f"{percentage(repeats['repeat_conflict_rate'])}.",
-        ])
+        lines.append(f"Supplied histogram: {repeats['retained_records']} retained records, "
+                     f"{repeats['repeated_pairs']} repeated pairs.")
+    if not repeats["repeated_pairs_max"]:
+        lines.append("No pairs repeat, so the repeat rate is undefined.")
+    elif repeats["repeated_pairs"] is None:
+        lines.append("Conflict rate among repeated pairs (conditional bounds): "
+                     f"{percentage(repeats['repeat_conflict_rate_min'])} to "
+                     f"{percentage(repeats['repeat_conflict_rate_max'])}.")
+        if not repeats["repeated_pairs_min"]:
+            lines.append("The rate applies only when at least one pair repeats.")
+    else:
+        lines.append("Conflict rate among repeated pairs (from supplied counts): "
+                     f"{percentage(repeats['repeat_conflict_rate'])}.")
     lines.extend([
         "The histogram must come from the same population as the reported pairs.",
         "Conflicts do not establish lab error. Repeated records do not establish independent retests.",
