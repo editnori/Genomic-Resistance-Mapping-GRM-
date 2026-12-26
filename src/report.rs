@@ -263,15 +263,22 @@ struct CatalogCounts {
     lineages: Option<usize>,
 }
 
+// JavaScript's Number.MAX_SAFE_INTEGER, before conversion to the host width.
+const MAX_SAFE_COUNT: u64 = (1 << 53) - 1;
+
+fn safe_count(v: &Value) -> Option<u64> {
+    v.as_u64().filter(|&n| n <= MAX_SAFE_COUNT)
+}
+
+fn display_count(v: &Value) -> Option<usize> {
+    usize::try_from(safe_count(v)?).ok()
+}
+
 fn catalog_counts(c: &Value) -> Result<CatalogCounts> {
     anyhow::ensure!(c.is_object(), "counts");
     let count = |key: &str| {
         c.get(key)
-            .map(|v| {
-                v.as_u64()
-                    .and_then(|n| usize::try_from(n).ok())
-                    .with_context(|| format!("counts.{key}"))
-            })
+            .map(|v| display_count(v).with_context(|| format!("counts.{key}")))
             .transpose()
     };
     let samples = count("samples")?.context("counts.samples")?;
@@ -286,6 +293,12 @@ fn catalog_counts(c: &Value) -> Result<CatalogCounts> {
         labels_from_mic.is_none_or(|n| n <= samples),
         "counts.labels_from_mic"
     );
+    // These counts travel only in the copied detail report.
+    for key in ["patterns", "kmers", "min_support"] {
+        if let Some(v) = c.get(key) {
+            anyhow::ensure!(safe_count(v).is_some(), "counts.{key}");
+        }
+    }
     Ok(CatalogCounts {
         samples,
         resistant,
@@ -296,6 +309,34 @@ fn catalog_counts(c: &Value) -> Result<CatalogCounts> {
         features: count("features")?,
         lineages: count("lineages")?,
     })
+}
+
+// Check before optional deserialization can discard an overflowing row.
+fn check_learner_counts(splits: &Value) -> Result<()> {
+    for split in splits.as_array().into_iter().flatten() {
+        for row in split["learners"].as_array().into_iter().flatten() {
+            for key in ["resistant", "susceptible"] {
+                if let Some(v) = row["no_call"].get(key) {
+                    anyhow::ensure!(display_count(v).is_some(), "splits.learners.no_call.{key}");
+                }
+            }
+            for group in ["metrics", "called_metrics"] {
+                for key in ["n", "tp", "tn", "fp", "fn"] {
+                    if let Some(v) = row[group].get(key) {
+                        anyhow::ensure!(
+                            if group == "metrics" {
+                                display_count(v).is_some()
+                            } else {
+                                safe_count(v).is_some()
+                            },
+                            "splits.learners.{group}.{key}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 struct PanelDisplay {
@@ -310,6 +351,12 @@ fn panel_display(p: &Value, totals: &CatalogCounts) -> Result<PanelDisplay> {
         p.get("metrics").is_none_or(Value::is_object),
         "panels.metrics"
     );
+    for annotation in p["detected"].as_array().into_iter().flatten() {
+        anyhow::ensure!(
+            safe_count(&annotation[1]).is_some() && safe_count(&annotation[2]).is_some(),
+            "panels.detected"
+        );
+    }
     let m = &p["metrics"];
     let no_call = match p.get("no_call") {
         None | Some(Value::Null) => None,
@@ -1174,6 +1221,12 @@ pub fn build(layout: &Layout, legacy_kover: &Path) -> Result<std::path::PathBuf>
                 .iter()
                 .map(|p| Ok((p, panel_display(p, &totals)?)))
                 .collect::<Result<Vec<_>>>()?;
+            check_learner_counts(&report["splits"])?;
+            let benchmark = kover.get(&(spec.species.clone(), spec.antibiotic.clone()));
+            if let Some(row) = benchmark {
+                anyhow::ensure!(row.n_rules <= MAX_SAFE_COUNT as f64, "kover.n_rules");
+                anyhow::ensure!(row.n_examples <= MAX_SAFE_COUNT as f64, "kover.n_examples");
+            }
             dataset_files.stage(file, &bytes)?;
             reported += 1;
             let splits = report["splits"].as_array().cloned().unwrap_or_default();
@@ -1252,9 +1305,7 @@ pub fn build(layout: &Layout, legacy_kover: &Path) -> Result<std::path::PathBuf>
                     .and_then(Value::as_f64),
                 scm_rules: rule_text(&report),
                 panels,
-                kover: kover
-                    .get(&(spec.species.clone(), spec.antibiotic.clone()))
-                    .cloned(),
+                kover: benchmark.cloned(),
                 learners,
             });
         }
@@ -2062,6 +2113,37 @@ mod tests {
         let mut c = serde_json::json!({"samples": 0, "resistant": 0, "features": 0});
         let t = catalog_counts(&c).unwrap();
         assert_eq!(t.features, Some(0));
+        let mut edge = c.clone();
+        let limit = (1u64 << 53) - 1;
+        for key in ["kmers", "patterns", "min_support"] {
+            let mut detail = c.clone();
+            for n in [4_294_967_296u64, limit] {
+                detail[key] = n.into();
+                assert_eq!(safe_count(&detail[key]), Some(n));
+                catalog_counts(&detail).unwrap();
+            }
+            detail[key] = (limit + 1).into();
+            assert_eq!(
+                catalog_counts(&detail).err().unwrap().to_string(),
+                format!("counts.{key}")
+            );
+        }
+        edge["features"] = limit.into();
+        if let Ok(expected) = usize::try_from(limit) {
+            assert_eq!(catalog_counts(&edge).unwrap().features, Some(expected));
+        } else {
+            assert_eq!(
+                catalog_counts(&edge).err().unwrap().to_string(),
+                "counts.features"
+            );
+        }
+        for n in [limit + 1, limit + 2, u64::MAX] {
+            edge["features"] = n.into();
+            assert_eq!(
+                catalog_counts(&edge).err().unwrap().to_string(),
+                "counts.features"
+            );
+        }
         assert_eq!(t.lineages, None);
         for key in [
             "features",
