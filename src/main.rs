@@ -3424,6 +3424,21 @@ enum MicArmArg {
     /// `sigma` and dual-head clamping.
     #[value(name = "oof-auglag-ens-b1")]
     OofAugLagEnsB1,
+    /// Wave 2B ablation: Block-0+1 (`b01`) with original 0.25 censored validation weight.
+    #[value(name = "oof-auglag-ens-b01-origval")]
+    OofAugLagEnsB01OrigVal,
+    /// Wave 2B Upgrade 1: Block-0 (`sub::` + `class::` + known-gene) + Block-1 3-head ensemble
+    /// with symmetric censored-tail validation weighting and all-row inner-OOF interval-NLL sigma.
+    #[value(name = "oof-auglag-ens-b01")]
+    OofAugLagEnsB01,
+    /// Wave 2B Upgrade 1: `oof-auglag-ens-b01` + 1-SE guarded CMH-screened K31 residual strictly
+    /// inside outer training folds.
+    #[value(name = "oof-auglag-ens-b01-k31-guarded")]
+    OofAugLagEnsB01K31Guarded,
+    /// Wave 2B Upgrade 1 negative control: identical to `oof-auglag-ens-b01-k31-guarded` with
+    /// deterministically permuted K31 columns inside each outer fold (must not degrade vs `b01`).
+    #[value(name = "oof-auglag-ens-b01-k31-shuffled")]
+    OofAugLagEnsB01K31Shuffled,
 }
 
 impl From<MicArmArg> for grm::learn::micplan::Arm {
@@ -3444,6 +3459,10 @@ impl From<MicArmArg> for grm::learn::micplan::Arm {
             MicArmArg::CensorAdmetAugLag => Self::CensorAdmetAugLag,
             MicArmArg::OofAugLagB1 => Self::OofAugLagB1,
             MicArmArg::OofAugLagEnsB1 => Self::OofAugLagEnsB1,
+            MicArmArg::OofAugLagEnsB01OrigVal => Self::OofAugLagEnsB01OrigVal,
+            MicArmArg::OofAugLagEnsB01 => Self::OofAugLagEnsB01,
+            MicArmArg::OofAugLagEnsB01K31Guarded => Self::OofAugLagEnsB01K31Guarded,
+            MicArmArg::OofAugLagEnsB01K31Shuffled => Self::OofAugLagEnsB01K31Shuffled,
         }
     }
 }

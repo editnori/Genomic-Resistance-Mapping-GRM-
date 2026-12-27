@@ -1918,6 +1918,34 @@ fn load_mic_program_block(
     Ok((block.x, inputs))
 }
 
+fn load_mic_program_b01_block(
+    cfg: &MicProgramConfig,
+    sample_ids: &[String],
+    min_support: u32,
+    species_slug: &str,
+    drug: &str,
+    catalog_hits: &HashMap<String, Vec<catalog::FamilyHit>>,
+) -> Result<BitMatrix> {
+    let drug_rule = catalog::drug_rule(drug);
+    let mut calls: Vec<BTreeSet<String>> = vec![BTreeSet::new(); sample_ids.len()];
+    for (idx, id) in sample_ids.iter().enumerate() {
+        let path = cfg.tables.join(format!("{id}.tsv"));
+        let raw = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        let text =
+            String::from_utf8(raw).with_context(|| format!("read UTF-8 {}", path.display()))?;
+        let mut set = crate::input_arms::read_table_b01(&text, cfg.rows, species_slug, drug)
+            .with_context(|| format!("table {}", path.display()))?;
+        if let Some(ref rule) = drug_rule {
+            let hits = catalog_hits.get(id).map(Vec::as_slice).unwrap_or(&[]);
+            if catalog::explain_v2(rule, hits, species_slug, drug).0 {
+                set.insert("rule::catalog_known_gene_v2".to_string());
+            }
+        }
+        calls[idx] = set;
+    }
+    Ok(crate::input_arms::program_block(&calls, min_support).x)
+}
+
 /// Loads a genome-to-study/BioProject mapping from JSONL (plain or `.gz`,
 /// including multi-member `.gz`, reading `genome_id` and
 /// `bioproject_accession` / `study` / `group` with BV-BRC `value_text`
@@ -2247,6 +2275,7 @@ fn mic_plan_result(
     refusal: Option<String>,
     grouping: Option<&micplan::HoldoutGrouping<'_>>,
     program_x: Option<&BitMatrix>,
+    program_b01_x: Option<&BitMatrix>,
     program_inputs: Option<MicProgramInputs>,
     tobit_re: Option<&micplan::TobitReInputs<'_>>,
     started: Instant,
@@ -2257,7 +2286,7 @@ fn mic_plan_result(
         .map(|i| e.groups[i])
         .collect();
     let fit = match refusal {
-        None => micplan::fit_plan_with_options(
+        None => micplan::fit_plan_with_b01_options(
             &e.ds.x,
             &e.ds.y,
             &mics,
@@ -2268,6 +2297,7 @@ fn mic_plan_result(
             arms,
             grouping,
             program_x,
+            program_b01_x,
             tobit_re,
         ),
         Some(why) => micplan::refused(why, arms, &mics, roles),
@@ -2430,6 +2460,31 @@ pub fn mic_plan_species_with_tobit_options(
         let loaded_program = program
             .map(|pcfg| load_mic_program_block(pcfg, &sample_ids, e.min_support))
             .transpose()?;
+        let need_b01 = arms.iter().any(|a| {
+            matches!(
+                a,
+                micplan::Arm::OofAugLagEnsB01OrigVal
+                    | micplan::Arm::OofAugLagEnsB01
+                    | micplan::Arm::OofAugLagEnsB01K31Guarded
+                    | micplan::Arm::OofAugLagEnsB01K31Shuffled
+            )
+        });
+        let loaded_b01 = if need_b01 {
+            program
+                .map(|pcfg| {
+                    load_mic_program_b01_block(
+                        pcfg,
+                        &sample_ids,
+                        e.min_support,
+                        slug,
+                        &spec.antibiotic,
+                        &input.hits,
+                    )
+                })
+                .transpose()?
+        } else {
+            None
+        };
         let site_ids_owned: Option<Vec<usize>> = if let Some(ref map) = external_sites {
             anyhow::ensure!(
                 sample_ids.iter().any(|id| map.contains_key(id)),
@@ -2520,6 +2575,7 @@ pub fn mic_plan_species_with_tobit_options(
             refusal,
             Some(&grouping),
             program_x.as_ref(),
+            loaded_b01.as_ref(),
             program_inputs,
             tobit_re_inputs.as_ref(),
             started,
@@ -2727,6 +2783,31 @@ pub fn mic_plan_fold_file_with_tobit_options(
     let loaded_program = program
         .map(|pcfg| load_mic_program_block(pcfg, &sample_ids, e.min_support))
         .transpose()?;
+    let need_b01 = arms.iter().any(|a| {
+        matches!(
+            a,
+            micplan::Arm::OofAugLagEnsB01OrigVal
+                | micplan::Arm::OofAugLagEnsB01
+                | micplan::Arm::OofAugLagEnsB01K31Guarded
+                | micplan::Arm::OofAugLagEnsB01K31Shuffled
+        )
+    });
+    let loaded_b01 = if need_b01 {
+        program
+            .map(|pcfg| {
+                load_mic_program_b01_block(
+                    pcfg,
+                    &sample_ids,
+                    e.min_support,
+                    slug,
+                    &spec.antibiotic,
+                    &input.hits,
+                )
+            })
+            .transpose()?
+    } else {
+        None
+    };
     let site_ids_owned: Option<Vec<usize>> = if let Some(ref map) = external_sites {
         anyhow::ensure!(
             sample_ids.iter().any(|id| map.contains_key(id)),
@@ -2823,6 +2904,7 @@ pub fn mic_plan_fold_file_with_tobit_options(
         None,
         Some(&grouping),
         program_x.as_ref(),
+        loaded_b01.as_ref(),
         program_inputs,
         tobit_re_inputs.as_ref(),
         started,
