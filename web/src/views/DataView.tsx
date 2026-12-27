@@ -34,15 +34,22 @@ const DataSection = ({ id, n, title, children }: { id: string; n: number; title:
   </section>
 );
 
+const isCount = (n: number) => Number.isSafeInteger(n) && n >= 0;
+const displayCount = (n: number) => isCount(n) ? int(n) : "Unavailable";
+const share = (part: number, whole: number) =>
+  isCount(part) && isCount(whole) && whole > 0 && part <= whole ? part / whole : null;
+
+const shareText = (fraction: number | null) => fraction === null ? "Unavailable" : pct(fraction);
+
 /** A count's length on a track of the whole: blue for what was kept, hatched
  *  blue for a distinct kind kept in records but excluded from model training,
  *  and grey for what was set aside. */
-const Bar = ({ value, max, tone = "kept" }: { value: number; max: number; tone?: "kept" | "dropped" | "excluded" }) => (
+const Bar = ({ fraction, tone = "kept" }: { fraction: number | null; tone?: "kept" | "dropped" | "excluded" }) => fraction === null || fraction === 0 ? null : (
   <span className="relative block h-2.5 w-full min-w-[6rem] overflow-hidden rounded-sm bg-surface-subtle" aria-hidden="true">
     <span
       className={`absolute inset-y-0 left-0 rounded-r-sm ${tone === "kept" ? "bg-[color:var(--series-s)]" : tone === "dropped" ? "bg-[color:var(--series-neutral)]" : ""}`}
       style={{
-        width: `${max === 0 ? 0 : Math.max(0.5, (value / max) * 100)}%`,
+        width: `${Math.max(0.5, fraction * 100)}%`,
         ...(tone === "excluded"
           ? {
               backgroundImage: "repeating-linear-gradient(135deg, var(--series-s) 0 3px, rgb(var(--paper-pure)) 3px 6px)",
@@ -71,11 +78,11 @@ const StageTable = ({ label, stages, whole }: { label: string; stages: Stage[]; 
               {s.label}
               {s.note !== undefined ? <span className="block text-tiny font-normal text-muted-text">{s.note}</span> : null}
             </th>
-            <td className="w-24 px-2 py-1.5 text-right align-top tabular-nums">{int(s.count)}</td>
-            <td className="w-16 py-1.5 pl-2 pr-0 text-right align-top tabular-nums text-muted-text sm:pr-2">{pct(whole === 0 ? 0 : s.count / whole)}</td>
+            <td className="w-24 px-2 py-1.5 text-right align-top tabular-nums">{displayCount(s.count)}</td>
+            <td className="w-16 py-1.5 pl-2 pr-0 text-right align-top tabular-nums text-muted-text sm:pr-2">{shareText(share(s.count, whole))}</td>
             <td className="hidden w-[34%] py-1.5 pl-2 pr-0 align-top sm:table-cell">
               <span className="flex h-[1.2rem] items-center">
-                <Bar value={s.count} max={whole} tone={s.tone} />
+                <Bar fraction={share(s.count, whole)} tone={s.tone} />
               </span>
             </td>
           </tr>
@@ -96,10 +103,10 @@ const BarList = ({ rows, label }: { rows: [string, number][]; label: string }) =
               <th scope="row" className="max-w-[12rem] py-1 pl-0 pr-2 text-left font-medium text-ink">
                 {k}
               </th>
-              <td className="w-20 py-1 pl-2 pr-0 text-right tabular-nums sm:pr-2">{int(v)}</td>
+              <td className="w-20 py-1 pl-2 pr-0 text-right tabular-nums sm:pr-2">{displayCount(v)}</td>
               <td className="hidden w-[45%] py-1 pl-2 pr-0 sm:table-cell">
                 <span className="flex h-[1.2rem] items-center">
-                  <Bar value={v} max={max} />
+                  <Bar fraction={share(v, max)} />
                 </span>
               </td>
             </tr>
@@ -261,7 +268,7 @@ const PathTable = ({ steps }: { steps: readonly PathStep[] }) => (
         </thead>
         <tbody>
           {steps.map((s, i) => (
-            <tr key={s.key} data-path-step={s.key} data-path-count={s.count} data-path-unit={s.unit} className="border-b border-hair">
+            <tr key={s.key} data-path-step={s.key} data-path-count={isCount(s.count) ? s.count : undefined} data-path-unit={s.unit} className="border-b border-hair">
               <th scope="row" className="py-2 pl-0 pr-2 text-left align-top font-medium text-ink">
                 <span className="flex items-baseline gap-2">
                   <span aria-hidden="true" className="w-4 shrink-0 text-tiny tabular-nums text-muted-text">
@@ -275,12 +282,12 @@ const PathTable = ({ steps }: { steps: readonly PathStep[] }) => (
               </th>
               <td className="hidden whitespace-nowrap px-2 py-2 align-top text-tiny text-muted-text sm:table-cell">{s.unit}</td>
               <td data-path-value="" className="whitespace-nowrap px-2 py-2 text-right align-top font-semibold tabular-nums text-ink">
-                {int(s.count)}
+                {displayCount(s.count)}
               </td>
               <td className="hidden w-32 px-2 py-2 align-top md:table-cell">
                 {s.unitMax !== null ? (
                   <span className="flex h-[1.2rem] items-center">
-                    <Bar value={s.count} max={s.unitMax} tone="kept" />
+                    <Bar fraction={share(s.count, s.unitMax)} tone="kept" />
                   </span>
                 ) : (
                   <span className="text-tiny text-muted-text" aria-hidden="true">
@@ -388,16 +395,21 @@ const FunnelSection = ({ manifest }: { manifest: Manifest }) => {
 
 const Sources = ({ corpus }: { corpus: Corpus }) => {
   const countries = corpus.countries.slice(0, 12);
-  const totalCountry = corpus.countries.reduce((a, c) => a + c[1], 0);
+  const totalCountry = corpus.countries.every(([, count]) => isCount(count))
+    ? corpus.countries.reduce((sum, [, count]) => sum + count, 0)
+    : null;
   const years = [...corpus.years].sort((a, b) => a[0].localeCompare(b[0]));
   const top = corpus.countries[0];
+  const topShare = top && totalCountry !== null ? share(top[1], totalCountry) : null;
   return (
     <>
       <p className="prose-measure text-note text-ink">
         BV-BRC isolates over-represent outbreaks, some countries, and some years.{" "}
         {top === undefined
           ? "No isolation country is recorded for the labeled genomes."
-          : `${top[0]} supplies ${pct(top[1] / Math.max(totalCountry, 1))} of labeled genomes with a recorded country${years.length > 0 ? `; collection years run from ${years[0]![0]} to ${years[years.length - 1]![0]}` : ""}.`}
+          : topShare === null
+            ? "Country share unavailable."
+            : `${top[0]} supplies ${pct(topShare)} of labeled genomes with a recorded country${years.length > 0 ? `; collection years run from ${years[0]![0]} to ${years[years.length - 1]![0]}` : ""}.`}
       </p>
       <div className="grid grid-cols-1 gap-x-12 gap-y-6 lg:grid-cols-2">
         <div>

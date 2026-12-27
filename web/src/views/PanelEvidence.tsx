@@ -7,7 +7,7 @@ import type { CatalogRow, Manifest } from "../data/schema";
 import { capitalize, datasetTitle, hasEverydayName, int, LEARNER_LABEL, pct, plural, speciesOption, speciesShort } from "../data/format";
 import { applyAxes, countBy, memberTest, type Axis } from "../data/facets";
 import { BARS } from "../data/metrics";
-import { classPools, distinctResistant, joinPanels, noCallWords, panelsWithoutBest, pool, share, type PanelRowJoined } from "../data/derive/tests";
+import { coverageWords, classPools, distinctResistant, joinPanels, noCallWords, panelsWithoutBest, pool, share, type PanelRowJoined, type PanelTotals } from "../data/derive/tests";
 import { BEST_LEARNER_WORDS } from "../data/derive/dataset";
 import { noBestWords } from "../data/derive/overview";
 import { Dropdown } from "../ui/Dropdown";
@@ -29,7 +29,14 @@ const axesFor = (f: Filters): Axis<PanelRowJoined>[] => [
   { id: "panel", test: memberTest(f.panels, (r) => r.panel) },
 ];
 
-const found = (caught: number, of: number): string => `${int(caught)} of ${int(of)} (${pct(share(caught, of))})`;
+const found = (caught: number | null, of: number): string => caught === null ? "Unavailable" : `${int(caught)} of ${int(of)}${of ? ` (${pct(share(caught, of))})` : ""}`;
+
+const noCallCell = (r: PanelTotals) => (
+  <>
+    {noCallWords(r)}
+    {coverageWords(r) && <span className="block max-w-64 whitespace-normal text-tiny text-muted-text">{coverageWords(r)}</span>}
+  </>
+);
 
 const rowColumns: Column<PanelRowJoined>[] = [
   {
@@ -56,7 +63,7 @@ const rowColumns: Column<PanelRowJoined>[] = [
       <span className="block whitespace-nowrap">
         <span className="block">{pct(share(r.caught, r.calledResistant))}</span>
         <span className="block text-tiny text-muted-text">
-          {int(r.caught)} of {int(r.calledResistant)}
+          {r.caught === null ? "Unavailable" : `${int(r.caught)} of ${int(r.calledResistant)}`}
         </span>
       </span>
     ),
@@ -72,12 +79,12 @@ const rowColumns: Column<PanelRowJoined>[] = [
     id: "nocall",
     header: "No call",
     align: "right",
-    sortValue: (r) => r.noCallResistant + r.noCallSusceptible,
+    sortValue: (r) => r.noCallIncomplete ? null : r.noCallResistant + r.noCallSusceptible,
     className: "whitespace-nowrap",
-    cell: (r) => (r.noCallResistant + r.noCallSusceptible === 0 ? <span className="text-muted-text">None</span> : noCallWords(r.noCallResistant, r.noCallSusceptible)),
+    cell: noCallCell,
   },
-  { id: "vme", header: "VME", unit: "≤1.5%", align: "right", sortValue: (r) => r.metrics.vme, firstDir: "asc", status: (r) => ({ value: r.metrics.vme, bar: BARS.vme }), cell: (r) => pct(r.metrics.vme) },
-  { id: "me", header: "ME", unit: "≤3%", align: "right", sortValue: (r) => r.metrics.me, firstDir: "asc", status: (r) => ({ value: r.metrics.me, bar: BARS.me }), cell: (r) => pct(r.metrics.me) },
+  { id: "vme", header: "VME", unit: "≤1.5%", align: "right", sortValue: (r) => r.metrics.vme, firstDir: "asc", status: (r) => r.metrics.vme == null ? null : ({ value: r.metrics.vme, bar: BARS.vme }), cell: (r) => pct(r.metrics.vme) },
+  { id: "me", header: "ME", unit: "≤3%", align: "right", sortValue: (r) => r.metrics.me, firstDir: "asc", status: (r) => r.metrics.me == null ? null : ({ value: r.metrics.me, bar: BARS.me }), cell: (r) => pct(r.metrics.me) },
   {
     id: "learner",
     header: "Learner",
@@ -115,6 +122,7 @@ export const PanelEvidence = ({ manifest, onOpen }: { manifest: Manifest; onOpen
   const datasetRows = new Map(manifest.datasets.map((d) => [d.id, d]));
   const pooled = pool(rows);
   const distinct = distinctResistant(rows);
+  const learner = rows.every((r) => r.modelResistant === r.resistant) ? BEST_LEARNER_WORDS : "the best random-split learner";
 
   if (all.length === 0) return <p className="prose-measure">No panel targets an analyzed drug yet.</p>;
   return (
@@ -153,9 +161,11 @@ export const PanelEvidence = ({ manifest, onOpen }: { manifest: Manifest; onOpen
             counts as found when its genome carries one of the panel&apos;s targets.
           </p>
           <p className="prose-measure">
-            Across {plural(byPanel.length, "panel")} and {plural(pooled.datasets, "panel and dataset pair")} over {plural(distinct.datasets, "dataset")} with {int(distinct.resistant)} distinct resistant isolates, targets are found in{" "}
-            {pct(share(pooled.caught, pooled.calledResistant))} of {int(pooled.calledResistant)} resistant evaluations with a panel call; {BEST_LEARNER_WORDS} calls {pct(share(pooled.modelCaught, pooled.modelResistant))} of {int(pooled.modelResistant)} resistant.
-            {pooled.noCallResistant > 0 ? ` ${plural(pooled.noCallResistant, "resistant evaluation")} with no probe call ${pooled.noCallResistant === 1 ? "is" : "are"} left out of the panel share and kept in the learner's.` : ""} An isolate scored by two panels counts once per panel.
+            Across {plural(byPanel.length, "panel")} and {plural(pooled.datasets, "panel and dataset pair")} over {plural(distinct.datasets, "dataset")} with {int(distinct.resistant)} distinct resistant isolates in the catalog, there are{" "}
+            {int(pooled.calledResistant)} resistant evaluations with a panel call. Target share is {pooled.caught === null || !pooled.calledResistant ? "unavailable" : pct(share(pooled.caught, pooled.calledResistant))}.{" "}
+            {capitalize(learner)} scores {int(pooled.modelResistant)} resistant evaluations and calls {int(pooled.modelCaught)} resistant{pooled.modelResistant ? ` (${pct(share(pooled.modelCaught, pooled.modelResistant))})` : ""}.
+            {pooled.noCallResistant > 0 ? ` The panel share excludes ${plural(pooled.noCallResistant, "reported resistant evaluation")} with no probe call.` : ""}{" "}
+            {coverageWords(pooled)} An isolate scored by two panels counts once per panel.
             {noBestWords(panelsWithoutBest(manifest), " with a simulated panel")}
           </p>
 
@@ -165,7 +175,7 @@ export const PanelEvidence = ({ manifest, onOpen }: { manifest: Manifest; onOpen
               <table className="w-full border-collapse text-control">
                 <thead>
                   <tr className="border-b border-hair">
-                    {["Panel", "Datasets", "Resistant", "Found", "No call", "Learner", "False positives"].map((h, i) => (
+                    {["Panel", "Datasets", "Catalog resistant", "Found", "No call", "Learner", "False positives"].map((h, i) => (
                       <th key={h} scope="col" className={`${TH} ${i === 0 ? "text-left" : "text-right"}`}>
                         {h}
                       </th>
@@ -181,10 +191,10 @@ export const PanelEvidence = ({ manifest, onOpen }: { manifest: Manifest; onOpen
                       <td className="px-2 py-2 text-right tabular-nums">{int(p.datasets)}</td>
                       <td className="px-2 py-2 text-right tabular-nums">{int(p.resistant)}</td>
                       <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums">{found(p.caught, p.calledResistant)}</td>
-                      <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums">{noCallWords(p.noCallResistant, p.noCallSusceptible)}</td>
+                      <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums">{noCallCell(p)}</td>
                       <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums">{found(p.modelCaught, p.modelResistant)}</td>
                       <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums">
-                        {int(p.falseCalls)} of {int(p.calledSusceptible)}
+                        {p.falseCalls === null ? "Unavailable" : `${int(p.falseCalls)} of ${int(p.calledSusceptible)}`}
                       </td>
                     </tr>
                   ))}
@@ -192,7 +202,7 @@ export const PanelEvidence = ({ manifest, onOpen }: { manifest: Manifest; onOpen
               </table>
             </ScrollFrame>
             <p className="type-note mt-2">
-              Found is resistant isolates whose genome carries a target, over those the panel calls; Learner is resistant isolates the learner calls resistant, over all it scores; False positives is susceptible isolates with a target. Pooled over datasets, weighting each by its resistant isolates; counts are rebuilt from rates and size where a row carries none.
+              Found is resistant isolates whose genome carries a target, over those the panel calls; Learner is resistant isolates the learner calls resistant, over all it scores; False positives is susceptible isolates with a target. Each share pools its own denominator across datasets. When exact counts are absent, we estimate counts from rates using catalog class sizes, subtracting reported deferrals for the panel.
             </p>
           </div>
 
@@ -202,7 +212,7 @@ export const PanelEvidence = ({ manifest, onOpen }: { manifest: Manifest; onOpen
               <table className="w-full border-collapse text-control">
                 <thead>
                   <tr className="border-b border-hair">
-                    {["Drug class", "Datasets", "Resistant", "No call", "Found", "False positives", "Catalog"].map((h, i) => (
+                    {["Drug class", "Datasets", "Catalog resistant", "No call", "Found", "False positives", "Catalog"].map((h, i) => (
                       <th key={h} scope="col" className={`${TH} ${i === 0 ? "text-left" : "text-right"}`}>
                         {h}
                       </th>
@@ -222,11 +232,11 @@ export const PanelEvidence = ({ manifest, onOpen }: { manifest: Manifest; onOpen
                         </th>
                         <td className="px-2 py-2 text-right tabular-nums">{int(c.datasets)}</td>
                         <td className="px-2 py-2 text-right tabular-nums">{int(c.resistant)}</td>
-                        <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums">{noCallWords(c.noCallResistant, c.noCallSusceptible)}</td>
+                        <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums">{noCallCell(c)}</td>
                         <td className="px-2 py-2 text-right tabular-nums">{pct(share(c.caught, c.calledResistant))}</td>
                         <td className="px-2 py-2 text-right tabular-nums">{pct(share(c.falseCalls, c.calledSusceptible))}</td>
                         <td className="px-2 py-2 text-right tabular-nums">
-                          {whole.resistant === 0 ? <span className="text-muted-text">No rule</span> : pct(share(whole.caught, whole.resistant))}
+                          {ruled.length === 0 ? <span className="text-muted-text">No rule</span> : pct(share(whole.caught, whole.resistant))}
                           {ruled.length > 0 && ruled.length < inClass.length ? <span className="block text-tiny text-muted-text">{int(ruled.length)} of {int(inClass.length)} datasets</span> : null}
                         </td>
                       </tr>
@@ -254,7 +264,7 @@ export const PanelEvidence = ({ manifest, onOpen }: { manifest: Manifest; onOpen
             <p className="type-note mt-2">
               Found is resistant isolates with a panel call whose assembled genome carries a target, over the resistant isolates the panel calls; Specificity is susceptible isolates with a
               panel call and no target, over the susceptible isolates it calls. No call counts isolates whose genome carries none of a probe assay&apos;s k-mers: they are neither found nor
-              missed. Learner is the share of all resistant isolates {BEST_LEARNER_WORDS} calls resistant. VME and ME are read against the limits in their headers, adapted from FDA&apos;s 2009 guidance for growth-based susceptibility test systems as a research screen.
+              missed. Learner is the share of scored resistant isolates that {learner} calls resistant. VME and ME are read against the limits in their headers, adapted from FDA&apos;s 2009 guidance for growth-based susceptibility test systems as a research screen.
             </p>
           </div>
         </>

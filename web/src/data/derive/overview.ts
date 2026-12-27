@@ -156,14 +156,17 @@ export const minClassOf = (recorded: number | undefined): number => recorded ?? 
 export type ClassMinimum =
   | { kind: "value"; value: number }
   | { kind: "mixed"; reports: [minimum: number, reports: number][] }
+  | { kind: "unknown" }
   | { kind: "unavailable" };
 
 export const classMinimum = (rows: readonly CatalogRow[]): ClassMinimum => {
   const by = new Map<number, number>();
-  rows.forEach((r) => {
+  for (const r of rows) {
+    // Only omission carries the historical default. Explicit null means unknown.
+    if (r.min_class === null) return { kind: "unknown" };
     const minimum = minClassOf(r.min_class);
     by.set(minimum, (by.get(minimum) ?? 0) + 1);
-  });
+  }
   const reports = [...by.entries()].sort((a, b) => a[0] - b[0]);
   if (reports.length === 0) return { kind: "unavailable" };
   return reports.length === 1 ? { kind: "value", value: reports[0]![0] } : { kind: "mixed", reports };
@@ -174,6 +177,7 @@ export const classMinimum = (rows: readonly CatalogRow[]): ClassMinimum => {
 export const datasetRule = (c: ClassMinimum): string => {
   const genomes = "genomes that passed QC and have a reported lab call";
   if (c.kind === "value") return `at least ${int(c.value)} resistant and ${int(c.value)} susceptible ${genomes}`;
+  if (c.kind === "unknown") return `enough resistant and susceptible ${genomes} (class minimum unavailable for some reports)`;
   if (c.kind === "unavailable") return `enough resistant and susceptible ${genomes}; no dataset report records the minimum yet`;
   const each = listWords(c.reports.map(([minimum, n]) => `at least ${int(minimum)} of each in ${plural(n, "report")}`));
   return `enough resistant and susceptible ${genomes}: ${each}`;

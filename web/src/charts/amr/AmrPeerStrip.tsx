@@ -3,6 +3,7 @@
 // one tick per peer, a median line, and the active dataset's bold mark.
 
 import { int, pct } from "../../data/format";
+import { isRate } from "./isRate";
 
 export interface AmrPeerStripProps {
   /** Metric name, e.g. "Lineage accuracy". */
@@ -30,8 +31,10 @@ const PAD = 10;
 const TRACK_Y = 25;
 
 export const AmrPeerStrip = ({ label, value, peers, poolName }: AmrPeerStripProps) => {
-  if (peers.length < 3) return null;
-  const sorted = [...peers].sort((a, b) => a - b);
+  if (!isRate(value)) return null;
+  const usable = peers.filter(isRate);
+  if (usable.length < 3) return null;
+  const sorted = usable.sort((a, b) => a - b);
   const low = sorted[0]!;
   const high = sorted[sorted.length - 1]!;
   const p25 = quantile(sorted, 0.25);

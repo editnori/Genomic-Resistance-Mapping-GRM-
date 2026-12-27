@@ -50,6 +50,9 @@ export interface Lite {
   auroc: number | null;
 }
 
+/** Panel rates may be unavailable independently, including in legacy summaries. */
+export type PanelMetrics = { [K in keyof Lite]: number | null };
+
 /** A learner's Lite on one split. Its rates are null when it called no
  *  isolate; otherwise they cover the isolates it called. */
 export interface LearnerLite {
@@ -177,11 +180,11 @@ export interface CatalogBaseline {
 export interface PanelResult {
   id: string;
   name: string;
-  mirrors: string;
-  targets: string[];
-  metrics: BinaryMetrics;
+  mirrors?: string;
+  targets?: string[];
+  metrics: Partial<PanelMetrics> & (Confusion | { [K in keyof Confusion]?: never });
   /** [group, resistant carriers, susceptible carriers] */
-  detected: [string, number, number][];
+  detected?: [string, number, number][];
   no_call?: NoCall;
 }
 
@@ -353,18 +356,18 @@ export interface DatasetReport {
     resistant: number;
     susceptible: number;
     /** Samples whose label was inferred from MIC; 0 in audited reports. */
-    labels_from_mic: number;
+    labels_from_mic?: number;
     /** Matrix genomes whose resistant or susceptible label for this drug was
      *  inferred from MIC, left out of training and testing; out of samples +
      *  this. Absent in reports written before it was counted. */
     labels_from_mic_excluded?: number;
-    features: number;
-    patterns: number;
-    kmers: number;
+    features?: number;
+    patterns?: number;
+    kmers?: number;
     /** k of the species matrix; absent in reports written before it was recorded. */
     k?: number;
-    lineages: number;
-    min_support: number;
+    lineages?: number;
+    min_support?: number;
     /** Fewest resistant and fewest susceptible samples the dataset needed.
      *  Absent in reports written before it was recorded, when `grm learn`
      *  gated every dataset at 25; those read as 25. */
@@ -426,15 +429,15 @@ export interface CatalogRow {
   evaluation?: EvaluationAudit;
   n: number;
   n_resistant: number;
-  labels_from_mic: number;
+  labels_from_mic?: number | null;
   /** The report's counts.labels_from_mic_excluded, when it records one. */
-  labels_from_mic_excluded?: number;
+  labels_from_mic_excluded?: number | null;
   /** The report's counts.min_class; report.rs writes 25 for a report that
    *  records none. Absent in manifests built before report.rs wrote it,
    *  which read as 25 too. */
-  min_class?: number;
-  features: number;
-  lineages: number;
+  min_class?: number | null;
+  features?: number | null;
+  lineages?: number | null;
   best_learner: Learner | null;
   best_random: number | null;
   best_lineage: number | null;
@@ -446,7 +449,7 @@ export interface CatalogRow {
    *  numbered by the manifest's rule_text_version. */
   scm_rules: string[];
   /** [panel id, metrics] */
-  panels: [string, Lite][];
+  panels: [string, PanelMetrics][];
   /** Published Kover result for the same species and drug, if any. */
   kover: { sensitivity: number; specificity: number; balanced_accuracy: number; n_rules: number; n_examples: number } | null;
 }
@@ -459,12 +462,12 @@ export interface PanelSummaryRow {
   dataset: string;
   species: string;
   antibiotic: string;
-  metrics: Lite;
+  metrics: PanelMetrics;
   best_model: Lite;
   best_learner: Learner;
   counts?: Confusion;
   best_model_counts?: Confusion;
-  no_call?: NoCall;
+  no_call?: NoCall | null;
 }
 
 export interface UnsupportedPanelRow {

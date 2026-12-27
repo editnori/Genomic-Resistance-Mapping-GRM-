@@ -92,3 +92,74 @@ describe("catalog baseline wording", () => {
     expect(html).not.toContain(`>AMRFinderPlus ${version}<`);
   });
 });
+
+describe("copied panel detail and its index row", () => {
+  const row = manifest.panels.find((p) => p.dataset === report.id)!;
+  const { resistant, susceptible } = report.counts;
+  const cells = { n: resistant + susceptible, tp: resistant, tn: susceptible, fp: 0, fn: 0 };
+  const wire = (v: unknown) => JSON.parse(JSON.stringify(v));
+  const absent = { sensitivity: null, specificity: null, vme: null, me: null, auroc: null, balanced_accuracy: null };
+  const index = (no_call: unknown, counts?: unknown, metrics: typeof row.metrics = absent) =>
+    parseManifest(wire({
+      ...manifest,
+      datasets: manifest.datasets.filter((d) => d.id === row.dataset).map((d) => ({ ...d, panels: [[row.panel, metrics]] })),
+      panels: [{ ...row, metrics, no_call, counts }],
+    }));
+  const detail = (no_call: unknown, metrics?: unknown) =>
+    parseDataset(wire({ ...report, catalog: null, panels: [{ id: row.panel, name: row.name, no_call, metrics }] }));
+
+  it("reads explicit null like omission with complete cells", () => {
+    expect(index(undefined, cells).panels).toHaveLength(1);
+    expect(index(null, cells).panels).toHaveLength(1);
+    expect(detail(null, cells).panels[0]!.no_call).toBeUndefined();
+    expect(render(detail(null, cells))).toContain("Panel annotations unavailable");
+    expect(render(detail(null, cells))).not.toMatch(/NaN|undefined|Every one of|give no call/);
+  });
+
+  it("keeps deferrals without cells and reports missing measurements", () => {
+    const x = { resistant: 2, susceptible: 1 };
+    expect(index(x, undefined, { ...absent, sensitivity: 0.375 }).panels[0]!.no_call).toEqual(x);
+    const html = render(detail(x, { sensitivity: 0.375, specificity: 2, vme: null }));
+    expect(html).toContain("37.5%");
+    expect(html).toContain("2 resistant and 1 susceptible");
+    expect(html).toContain("Exact panel counts unavailable");
+    expect(html).not.toMatch(/NaN|undefined|200\.0%|none of its targets/);
+    const missing = render(detail(x));
+    expect(missing).toContain("Exact panel counts unavailable");
+    expect(missing.split("</table>")[0]).not.toMatch(/data-verdict|0\.0%|NaN|undefined/);
+  });
+
+  it("withholds rates for a class with no calls and preserves measured zero", () => {
+    const html = render(detail({ resistant, susceptible: 0 }, { sensitivity: 0.375, vme: 0.25, specificity: 0 }));
+    const table = html.split("</table>")[0]!;
+    expect(table).not.toMatch(/37\.5%|25\.0%/);
+    expect(table).toContain("0.0%");
+  });
+
+  it("requires complete detail coverage even for a legacy index subgroup", () => {
+    const subset = { ...cells, n: cells.n - 1, tp: cells.tp - 1 };
+    expect(index(undefined, subset).panels[0]!.counts).toEqual(subset);
+    for (const x of [undefined, null, { resistant: 0, susceptible: 0 }]) {
+      expect(() => detail(x, subset)).toThrow(/does not add up/);
+    }
+    const x = { resistant: 1, susceptible: 0 };
+    expect(index(x, subset).panels[0]!.counts).toEqual(subset);
+    expect(detail(x, subset).panels[0]!.metrics).toEqual(subset);
+  });
+
+  it("rejects malformed or out-of-class deferrals in either reader", () => {
+    for (const x of [{}, [], ...[-1, 0.5, 2 ** 53, resistant + 1, "1"].map((r) => ({ resistant: r, susceptible: 0 })), { resistant: 0, susceptible: susceptible + 1 }]) {
+      expect(() => index(x)).toThrow(/no_call/);
+      expect(() => detail(x, {})).toThrow(/no_call/);
+    }
+  });
+
+  it("rejects partial, unsafe and inconsistent cells even without deferrals", () => {
+    for (const c of [{ n: 1 }, { ...cells, n: 0 }, { ...cells, tp: resistant + 1, tn: susceptible - 1 },
+      { ...cells, fp: -1, tn: susceptible + 1 }, { ...cells, tp: 0.5, fn: resistant - 0.5 }, { ...cells, fn: null }]) {
+      expect(() => detail(null, c)).toThrow(/panels/);
+      expect(() => index(undefined, c)).toThrow(/panels/);
+    }
+    expect(() => detail(undefined, [])).toThrow(/metrics/);
+  });
+});

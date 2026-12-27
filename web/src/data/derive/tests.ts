@@ -1,24 +1,29 @@
 // Molecular-test findings from the manifest's panel rows. Pooled shares are
 // weighted by each dataset's resistant isolates, so a large dataset counts
 // for its size; panel rows carry exact counts, and older manifests carry only
-// rates, scaled by the catalog row's n.
+// rates, scaled by class size after reported deferrals.
 
 import { capitalize, int } from "../format";
 import type { CatalogRow, Manifest, PanelSummaryRow } from "../schema";
 
-export interface PanelRowJoined extends PanelSummaryRow {
-  row: CatalogRow | undefined;
+export interface PanelTotals {
   /** Resistant isolates in the dataset, and those the panel calls resistant. */
   resistant: number;
-  caught: number;
+  caught: number | null;
   calledResistant: number;
   modelResistant: number;
   modelCaught: number;
   susceptible: number;
   calledSusceptible: number;
-  falseCalls: number;
+  falseCalls: number | null;
+  /** Reported subtotals only when noCallIncomplete is true. */
+  noCallIncomplete: boolean;
   noCallResistant: number;
   noCallSusceptible: number;
+}
+
+export interface PanelRowJoined extends PanelSummaryRow, PanelTotals {
+  row: CatalogRow | undefined;
 }
 
 export const joinPanels = (m: Manifest): PanelRowJoined[] => {
@@ -28,38 +33,33 @@ export const joinPanels = (m: Manifest): PanelRowJoined[] => {
     const c = p.counts;
     const model = p.best_model_counts;
     const x = p.no_call ?? { resistant: 0, susceptible: 0 };
-    const calledResistant = c !== undefined ? c.tp + c.fn : (row?.n_resistant ?? 0);
-    const calledSusceptible = c !== undefined ? c.tn + c.fp : row === undefined ? 0 : row.n - row.n_resistant;
-    const resistant = calledResistant + x.resistant;
+    // Catalog totals stay fixed across panels. Exact cells can describe a
+    // smaller group in older reports, even without a reason for the gap.
+    const resistant = row?.n_resistant ?? ((c ? c.tp + c.fn : 0) + x.resistant);
+    const susceptible = row ? row.n - row.n_resistant : (c ? c.tn + c.fp : 0) + x.susceptible;
+    const calledResistant = c ? c.tp + c.fn : resistant - x.resistant;
+    const calledSusceptible = c ? c.tn + c.fp : susceptible - x.susceptible;
+    const noCallIncomplete = p.no_call == null && (calledResistant !== resistant || calledSusceptible !== susceptible);
     return {
       ...p,
       row,
       resistant,
-      caught: c !== undefined ? c.tp : Math.round(p.metrics.sensitivity * calledResistant),
+      caught: c !== undefined ? c.tp : p.metrics.sensitivity == null ? null : Math.round(p.metrics.sensitivity * calledResistant),
       calledResistant,
       modelResistant: model !== undefined ? model.tp + model.fn : resistant,
       modelCaught: model !== undefined ? model.tp : Math.round(p.best_model.sensitivity * resistant),
-      susceptible: calledSusceptible + x.susceptible,
+      susceptible,
+      noCallIncomplete,
       calledSusceptible,
-      falseCalls: c !== undefined ? c.fp : Math.round((1 - p.metrics.specificity) * calledSusceptible),
+      falseCalls: c !== undefined ? c.fp : p.metrics.specificity == null ? null : Math.round((1 - p.metrics.specificity) * calledSusceptible),
       noCallResistant: x.resistant,
       noCallSusceptible: x.susceptible,
     };
   });
 };
 
-export interface Pool {
+export interface Pool extends PanelTotals {
   datasets: number;
-  resistant: number;
-  caught: number;
-  calledResistant: number;
-  modelResistant: number;
-  modelCaught: number;
-  susceptible: number;
-  calledSusceptible: number;
-  falseCalls: number;
-  noCallResistant: number;
-  noCallSusceptible: number;
 }
 
 export const pool = (rows: readonly PanelRowJoined[]): Pool =>
@@ -67,29 +67,42 @@ export const pool = (rows: readonly PanelRowJoined[]): Pool =>
     (acc, r) => ({
       datasets: acc.datasets + 1,
       resistant: acc.resistant + r.resistant,
-      caught: acc.caught + r.caught,
+      caught: acc.caught === null || r.caught === null ? null : acc.caught + r.caught,
       calledResistant: acc.calledResistant + r.calledResistant,
       modelResistant: acc.modelResistant + r.modelResistant,
       modelCaught: acc.modelCaught + r.modelCaught,
       susceptible: acc.susceptible + r.susceptible,
       calledSusceptible: acc.calledSusceptible + r.calledSusceptible,
-      falseCalls: acc.falseCalls + r.falseCalls,
+      falseCalls: acc.falseCalls === null || r.falseCalls === null ? null : acc.falseCalls + r.falseCalls,
+      noCallIncomplete: acc.noCallIncomplete || r.noCallIncomplete,
       noCallResistant: acc.noCallResistant + r.noCallResistant,
       noCallSusceptible: acc.noCallSusceptible + r.noCallSusceptible,
     }),
-    { datasets: 0, resistant: 0, caught: 0, calledResistant: 0, modelResistant: 0, modelCaught: 0, susceptible: 0, calledSusceptible: 0, falseCalls: 0, noCallResistant: 0, noCallSusceptible: 0 },
+    { datasets: 0, resistant: 0, caught: 0, calledResistant: 0, modelResistant: 0, modelCaught: 0, susceptible: 0, calledSusceptible: 0, falseCalls: 0, noCallIncomplete: false, noCallResistant: 0, noCallSusceptible: 0 },
   );
 
 /** Datasets with a simulated panel but no best learner. report.rs writes a
  *  panel row only beside a best learner, so the panel rows leave them out. */
 export const panelsWithoutBest = (m: Manifest): number => m.datasets.filter((d) => d.best_learner === null && d.panels.length > 0).length;
 
-export const noCallWords = (resistant: number, susceptible: number): string =>
-  resistant + susceptible === 0 ? "None" : `${int(resistant)} resistant, ${int(susceptible)} susceptible`;
+export const noCallWords = (r: PanelTotals): string => {
+  const reported = r.noCallResistant + r.noCallSusceptible;
+  const counts = `${int(r.noCallResistant)} resistant, ${int(r.noCallSusceptible)} susceptible`;
+  if (r.noCallIncomplete) return reported ? `Unavailable (reported subset: ${counts})` : "Unavailable";
+  return reported ? counts : "None";
+};
+
+export const coverageWords = (r: PanelTotals): string => {
+  const resistant = r.resistant - r.calledResistant - r.noCallResistant;
+  const susceptible = r.susceptible - r.calledSusceptible - r.noCallSusceptible;
+  if (!resistant && !susceptible) return "";
+  if (resistant < 0 || susceptible < 0) return "Reported panel counts exceed the catalog total for at least one class.";
+  return `Panel coverage is incomplete. Unaccounted evaluations include ${int(resistant)} resistant and ${int(susceptible)} susceptible.`;
+};
 
 export const notScored = (reason: string): string => `Not scored. ${capitalize(reason)}${reason.endsWith(".") ? "" : "."}`;
 
-export const share = (part: number, whole: number): number | null => (whole === 0 ? null : part / whole);
+export const share = (part: number | null, whole: number): number | null => (part === null || whole === 0 ? null : part / whole);
 
 /** Distinct datasets behind a set of panel rows, and their resistant
  *  isolates counted once each (two panels on one dataset score the same
@@ -122,11 +135,14 @@ export interface ClassPool extends Pool {
  *  balanced accuracy, so a broad panel whose extra targets also flag many
  *  susceptible isolates does not win on catches alone. */
 export const classPools = (rows: readonly PanelRowJoined[]): ClassPool[] => {
-  const ba = (r: PanelRowJoined) => r.metrics.sensitivity + r.metrics.specificity;
+  const ba = (r: PanelRowJoined) =>
+    r.metrics.sensitivity == null || r.metrics.specificity == null
+      ? r.metrics.balanced_accuracy
+      : (r.metrics.sensitivity + r.metrics.specificity) / 2;
   const best = new Map<string, PanelRowJoined>();
   rows.forEach((r) => {
     const cur = best.get(r.dataset);
-    if (cur === undefined || ba(r) > ba(cur)) best.set(r.dataset, r);
+    if (cur === undefined || (ba(r) ?? -1) > (ba(cur) ?? -1)) best.set(r.dataset, r);
   });
   const by = new Map<string, PanelRowJoined[]>();
   best.forEach((r) => {
@@ -135,5 +151,5 @@ export const classPools = (rows: readonly PanelRowJoined[]): ClassPool[] => {
   });
   return [...by.entries()]
     .map(([drugClass, group]) => ({ drugClass, ...pool(group) }))
-    .sort((a, b) => (share(b.caught, b.calledResistant) ?? 0) - (share(a.caught, a.calledResistant) ?? 0));
+    .sort((a, b) => (share(b.caught, b.calledResistant) ?? -1) - (share(a.caught, a.calledResistant) ?? -1));
 };

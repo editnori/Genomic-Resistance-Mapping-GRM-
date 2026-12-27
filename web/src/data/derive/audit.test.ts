@@ -111,7 +111,7 @@ describe("panel pools", () => {
     const exact = { ...rates, counts: { n: 20, tp: 7, fp: 3, tn: 9, fn: 1 }, best_model_counts: { n: 20, tp: 8, fp: 2, tn: 10, fn: 0 } };
     const partial = { ...exact, best_model_counts: undefined };
     const [fromRates, fromCounts, fromBoth] = joinPanels({ ...manifest, panels: [rates, exact, partial] });
-    expect(fromCounts).toMatchObject({ resistant: 8, caught: 7, modelCaught: 8, susceptible: 12, falseCalls: 3 });
+    expect(fromCounts).toMatchObject({ calledResistant: 8, caught: 7, modelResistant: 8, modelCaught: 8, calledSusceptible: 12, falseCalls: 3 });
     expect(fromRates).toMatchObject({
       resistant: row.n_resistant,
       caught: Math.round(0.5 * row.n_resistant),
@@ -119,8 +119,8 @@ describe("panel pools", () => {
       susceptible: row.n - row.n_resistant,
       falseCalls: Math.round(0.5 * (row.n - row.n_resistant)),
     });
-    expect(fromBoth).toMatchObject({ resistant: 8, caught: 7, modelCaught: Math.round(0.9 * 8), falseCalls: 3 });
-    expect(fromCounts).toMatchObject({ noCallResistant: 0, noCallSusceptible: 0 });
+    expect(fromBoth).toMatchObject({ resistant: row.n_resistant, calledResistant: 8, caught: 7, modelCaught: Math.round(0.9 * row.n_resistant), falseCalls: 3 });
+    expect(fromCounts).toMatchObject({ noCallIncomplete: true, noCallResistant: 0, noCallSusceptible: 0 });
   });
 
   it("scores real probe rows on the isolates each method calls and keeps no-calls apart", () => {
@@ -131,6 +131,7 @@ describe("panel pools", () => {
       expect(r.susceptible).toBe(d.n - d.n_resistant);
       expect(r.calledResistant + r.noCallResistant).toBe(r.resistant);
       expect(r.calledSusceptible + r.noCallSusceptible).toBe(r.susceptible);
+      if (r.caught === null || r.falseCalls === null || r.metrics.sensitivity === null || r.metrics.specificity === null) throw new Error("Expected complete panel rates");
       expect(r.caught / r.calledResistant).toBeCloseTo(r.metrics.sensitivity, 12);
       expect(1 - r.falseCalls / r.calledSusceptible).toBeCloseTo(r.metrics.specificity, 12);
       expect(r.modelResistant).toBe(r.resistant);
@@ -151,6 +152,7 @@ describe("panel pools", () => {
       susceptible: 1659,
       calledSusceptible: 1655,
       falseCalls: 177,
+      noCallIncomplete: false,
       noCallResistant: 8,
       noCallSusceptible: 4,
     });
@@ -163,7 +165,8 @@ describe("panel pools", () => {
     expect(share(withNoCalls!.caught, withNoCalls!.calledResistant)).toBe(share(without!.caught, without!.calledResistant));
     expect(share(withNoCalls!.falseCalls, withNoCalls!.calledSusceptible)).toBe(share(without!.falseCalls, without!.calledSusceptible));
     expect(share(withNoCalls!.modelCaught, withNoCalls!.modelResistant)).toBe(share(without!.modelCaught, without!.modelResistant));
-    expect([withNoCalls!.resistant - without!.resistant, withNoCalls!.susceptible - without!.susceptible]).toEqual([4, 2]);
+    expect(without).toMatchObject({ resistant: withNoCalls!.resistant, susceptible: withNoCalls!.susceptible, noCallIncomplete: true });
+    expect([without!.resistant - without!.calledResistant, without!.susceptible - without!.calledSusceptible]).toEqual([4, 2]);
   });
 
   it("words an unsupported reason as one sentence", () => {

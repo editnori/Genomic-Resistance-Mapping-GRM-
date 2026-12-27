@@ -325,13 +325,13 @@ export const catalogRuleWords = (rule: readonly (readonly string[])[]): string =
  *  can be rebuilt; a probe assay (wild-type region probes) reports only its
  *  totals, under a label such as "mutation detected". */
 export const isGenePanel = (r: DatasetReport, panel: PanelResult): boolean =>
-  panel.detected.every(([group]) => r.catalog_groups.includes(group));
+  panel.metrics.n !== undefined && !panel.no_call && panel.detected !== undefined && panel.detected.every(([group]) => r.catalog_groups.includes(group));
 
 /** Sample-level panel result: a sample is positive when any group the panel
  *  detected anywhere in the dataset is among the sample's catalog groups.
  *  Null for a probe assay, whose per-sample calls are not in the report. */
 export const panelCalls = (r: DatasetReport, panel: PanelResult): boolean[] | null => {
-  if (!isGenePanel(r, panel)) return null;
+  if (!panel.detected || !isGenePanel(r, panel)) return null;
   const detected = new Set(panel.detected.map(([group]) => group));
   const positive = new Set(r.catalog_groups.flatMap((g, i) => (detected.has(g) ? [i] : [])));
   return r.samples.map((s) => s.groups.some((g) => positive.has(g)));
@@ -367,7 +367,7 @@ export interface UnexplainedFeature {
 export interface Unexplained {
   panel: PanelResult;
   /** Resistant isolates the panel calls susceptible. */
-  missed: number;
+  missed: number | null;
   susceptible: number;
   /** False for a probe assay: the report has no per-sample calls, so the
    *  missed isolates cannot be examined and `features` is empty. */
@@ -382,7 +382,7 @@ export const unexplained = (r: DatasetReport, panel: PanelResult, limit = 5): Un
   const truth = truthOf(r);
   const calls = panelCalls(r, panel);
   const nSusceptible = truth.filter((t) => !t).length;
-  if (calls === null) return { panel, missed: panel.metrics.fn, susceptible: nSusceptible, perSample: false, features: [] };
+  if (calls === null) return { panel, missed: panel.metrics.fn ?? null, susceptible: nSusceptible, perSample: false, features: [] };
   const missed = truth.map((res, i) => res && !calls[i]);
   const nMissed = missed.filter(Boolean).length;
   const lift = (f: { inMissed: number; inSusceptible: number }) => f.inMissed / Math.max(nMissed, 1) - f.inSusceptible / Math.max(nSusceptible, 1);

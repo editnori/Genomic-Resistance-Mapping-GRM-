@@ -5,6 +5,7 @@
 
 import { pct } from "../../data/format";
 import { BARS } from "../../data/metrics";
+import { isRate } from "./isRate";
 
 export interface ErrorRateInput {
   rate: number | null;
@@ -26,7 +27,7 @@ interface GaugeRowProps {
 }
 
 const GaugeRow = ({ name, limit, limitText, input }: GaugeRowProps) => {
-  if (input.rate === null) {
+  if (!isRate(input.rate)) {
     return (
       <div className="min-w-0">
         <div className="flex items-baseline justify-between gap-2 text-control">
@@ -40,8 +41,8 @@ const GaugeRow = ({ name, limit, limitText, input }: GaugeRowProps) => {
   const rate = input.rate;
   const lo = input.low ?? null;
   const hi = input.high ?? null;
-  const hasCi = lo !== null && hi !== null;
-  const scaleMax = Math.max(0.15, limit * 4, rate * 1.15, (hi ?? rate) * 1.08);
+  const hasCi = isRate(lo) && isRate(hi) && lo <= rate && rate <= hi;
+  const scaleMax = Math.max(0.15, limit * 4, rate * 1.15, (hasCi ? hi : rate) * 1.08);
   const pos = (v: number) => `${Math.max(0, Math.min(100, (v / scaleMax) * 100)).toFixed(2)}%`;
 
   const status: "meets" | "misses" | "open" | "no-interval" = !hasCi

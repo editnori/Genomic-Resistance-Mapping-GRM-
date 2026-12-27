@@ -23,7 +23,8 @@ interface Marker {
 /** One measure. A judged figure carries its own colour: deep green when it
  *  meets its bar, coral when it misses, with the verdict beside it in the
  *  same colour; an unjudged figure stays ink. */
-const Stat = ({ label, value, bar }: { label: string; value: number; bar?: ReferenceBar }) => {
+const Stat = ({ label, value, bar }: { label: string; value: number | null; bar?: ReferenceBar }) => {
+  if (value === null) return <div><div className="text-control font-medium text-muted-text">{label}</div>Unavailable</div>;
   const tone = bar === undefined ? "text-ink" : verdictOf(value, bar) === "meets" ? "text-live-text" : "text-coral-text";
   return (
     <div className="min-w-0">
@@ -95,7 +96,7 @@ export const PanelDesigner = ({ r }: { r: DatasetReport }) => {
   const genePanel = r.panels.find((p) => isGenePanel(r, p));
   const [chosen, setChosen] = useState<Set<string>>(() => {
     const panel = genePanel;
-    if (panel !== undefined) {
+    if (panel?.detected !== undefined) {
       const detected = new Set(panel.detected.map(([g]) => g));
       return new Set(r.catalog_groups.flatMap((g, i) => (detected.has(g) ? [`g${i}`] : [])));
     }
@@ -140,10 +141,10 @@ export const PanelDesigner = ({ r }: { r: DatasetReport }) => {
           : `This ${markerWord(chosen.size)} rule calls ${int(a.tp)} of ${int(a.tp + a.fn)} resistant isolates resistant, and ${int(a.fp)} of ${int(a.fp + a.tn)} susceptible isolates.`}
       </p>
       <div className="grid grid-cols-1 gap-x-10 gap-y-6 border-b border-hair pb-5 sm:grid-cols-2 lg:grid-cols-4" aria-live="polite">
-        <Stat label="Sensitivity" value={a.sensitivity} />
-        <Stat label="Specificity" value={a.specificity} />
-        <Stat label="VME" value={a.vme} bar={BARS.vme} />
-        <Stat label="ME" value={a.me} bar={BARS.me} />
+        <Stat label="Sensitivity" value={r.counts.resistant > 0 ? a.sensitivity : null} />
+        <Stat label="Specificity" value={r.counts.susceptible > 0 ? a.specificity : null} />
+        <Stat label="VME" value={r.counts.resistant > 0 ? a.vme : null} bar={BARS.vme} />
+        <Stat label="ME" value={r.counts.susceptible > 0 ? a.me : null} bar={BARS.me} />
       </div>
       <p className="type-note mt-3">Calls use every isolate, with no held-out split. The limits under VME and ME are a screen adapted from FDA&apos;s 2009 guidance for growth-based susceptibility test systems.</p>
       <div className="mt-5 grid grid-cols-1 gap-x-10 gap-y-6 lg:grid-cols-2">
