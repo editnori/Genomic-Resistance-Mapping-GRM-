@@ -2231,6 +2231,8 @@ def inner_cv_balanced_accuracy_1se_guard(
     *,
     cutoff: float = CUTOFF,
     se_mult: float = 1.0,
+    min_oof_dll: float = 0.0,
+    require_ll_mean_pos: bool = False,
 ) -> dict[str, Any]:
     """Lineage-clustered inner-CV `1-SE` balanced-accuracy gate for optional blocks.
 
@@ -2268,16 +2270,32 @@ def inner_cv_balanced_accuracy_1se_guard(
         if b_ba is not None and a_ba is not None:
             fold_diffs.append(float(a_ba - b_ba))
 
+    base_bll = float(inner_balanced_log_loss(p_base, yb))
+    aug_bll = float(inner_balanced_log_loss(p_aug, yb))
+    pooled_dll = float(base_bll - aug_bll)
+    ll_diffs: list[float] = []
+    for f_id in sorted(int(f) for f in np.unique(folds) if int(f) >= 0):
+        mask = folds == f_id
+        if int(np.sum(yb[mask])) > 0 and int(np.sum(~yb[mask])) > 0:
+            ll_diffs.append(
+                float(inner_balanced_log_loss(p_base[mask], yb[mask]))
+                - float(inner_balanced_log_loss(p_aug[mask], yb[mask]))
+            )
+    mean_fold_dll = float(np.mean(ll_diffs)) if ll_diffs else 0.0
+
     k_valid = len(fold_diffs)
     if k_valid >= 2:
         diffs_arr = np.asarray(fold_diffs, dtype=np.float64)
         mean_diff = float(np.mean(diffs_arr))
         sd_diff = float(np.std(diffs_arr, ddof=1))
         se_diff: float | None = float(sd_diff / math.sqrt(float(k_valid)))
-        admitted = bool(
+        ba_ok = bool(
             (mean_diff > float(se_mult) * se_diff + 1e-12)
             and (pooled_aug_f > pooled_base_f + 1e-12)
         )
+        dll_ok = (float(min_oof_dll) <= 0.0) or (pooled_dll >= float(min_oof_dll) - 1e-12)
+        ll_mean_ok = (not require_ll_mean_pos) or (mean_fold_dll > 1e-12)
+        admitted = bool(ba_ok and dll_ok and ll_mean_ok)
     else:
         mean_diff = float(fold_diffs[0]) if k_valid == 1 else 0.0
         se_diff = None
@@ -2287,11 +2305,17 @@ def inner_cv_balanced_accuracy_1se_guard(
         "guard_applied": True,
         "admitted": admitted,
         "se_mult": float(se_mult),
+        "min_oof_dll": float(min_oof_dll),
+        "require_ll_mean_pos": bool(require_ll_mean_pos),
         "base_inner_ba": pooled_base_f,
         "aug_inner_ba": pooled_aug_f,
         "pooled_delta_ba": float(pooled_aug_f - pooled_base_f),
         "mean_fold_delta_ba": mean_diff,
         "se_fold_delta_ba": se_diff,
+        "base_inner_bll": base_bll,
+        "aug_inner_bll": aug_bll,
+        "pooled_dll": pooled_dll,
+        "mean_fold_dll": mean_fold_dll,
         "valid_inner_folds": int(k_valid),
     }
 
@@ -2365,6 +2389,9 @@ def evaluate_block_l2_fold(
     max_sweeps: int = 3,
     guarded_from_index: int | None = None,
     guard_se_mult: float = 1.0,
+    guard_min_oof_dll: float = 0.0,
+    guard_require_ll_mean_pos: bool = False,
+    block2_ratio_floor_alphas: Sequence[float] | None = None,
     anchor2_scaling: str = "gram_trace",
 ) -> tuple[dict[str, Any], np.ndarray, dict[str, Any]]:
     """Run strict zero-leakage inner-CV multi-block L2 tuning and outer-train refit.
@@ -2441,6 +2468,7 @@ def evaluate_block_l2_fold(
     def _optimize_block_subset(
         sub_n: int,
         extra_anchors: Sequence[tuple[float, ...]] = (),
+        ratio_floor_alpha: float | None = None,
     ) -> tuple[tuple[float, ...], np.ndarray, int, int, int, tuple[float, ...]]:
         sub_cache: list[dict[str, Any]] = []
         for entry in inner_cache:
@@ -2481,6 +2509,25 @@ def evaluate_block_l2_fold(
             })
 
         eval_memo: dict[tuple[float, ...], tuple[tuple[float, float, tuple[float, ...]], bool]] = {}
+        ratio_mult: float | None = None
+        if ratio_floor_alpha is not None and sub_n >= 3:
+            n_f = max(len(sub_cache), 1)
+            mean_p_amr = sum(
+                float(e["tr_blocks"][0].shape[1] + e["tr_blocks"][1].shape[1]) for e in sub_cache
+            ) / float(n_f)
+            mean_p_kmer = sum(float(e["tr_blocks"][2].shape[1]) for e in sub_cache) / float(n_f)
+            if mean_p_kmer > 0.0:
+                ratio_mult = float(max(mean_p_kmer / max(mean_p_amr, 1.0), 1.0) ** float(ratio_floor_alpha))
+
+        def _project_ratio_floor(lams: tuple[float, ...]) -> tuple[float, ...]:
+            if ratio_mult is None or len(lams) < 3:
+                return lams
+            l0, l1, l2 = float(lams[0]), float(lams[1]), float(lams[2])
+            floor_l2 = min(ratio_mult * l1, 1e7)
+            if l2 + 1e-12 < floor_l2:
+                above = [g for g in lam_grid if g + 1e-12 >= floor_l2]
+                l2 = float(min(above)) if above else float(floor_l2)
+            return (l0, l1, l2) + tuple(float(x) for x in lams[3:])
 
         def _predict_oof(lams: tuple[float, ...]) -> tuple[np.ndarray, bool]:
             pooled_preds = np.full(tr_idx.shape[0], float(np.mean(y[tr_idx])), dtype=np.float64)
@@ -2508,6 +2555,7 @@ def evaluate_block_l2_fold(
             return pooled_preds, all_conv
 
         def _score_candidate(lams: tuple[float, ...]) -> tuple[tuple[float, float, tuple[float, ...]], bool]:
+            lams = _project_ratio_floor(lams)
             if lams in eval_memo:
                 return eval_memo[lams]
             pooled_preds, all_conv = _predict_oof(lams)
@@ -2585,15 +2633,16 @@ def evaluate_block_l2_fold(
                     for lam in lam_grid:
                         trial_list = list(cur_list)
                         trial_list[b_idx] = lam
-                        trial_t = tuple(trial_list)
+                        trial_t = _project_ratio_floor(tuple(trial_list))
                         t_key, t_conv = _score_candidate(trial_t)
+                        eff_lam = trial_t[b_idx]
                         if t_conv and (not best_g_conv or t_key < best_g_key):
                             best_g_key = t_key
-                            best_g_lam = lam
+                            best_g_lam = eff_lam
                             best_g_conv = True
                         elif not best_g_conv and not t_conv and t_key < best_g_key:
                             best_g_key = t_key
-                            best_g_lam = lam
+                            best_g_lam = eff_lam
                     if best_g_lam != cur_list[b_idx] or (best_g_conv and not cur_conv):
                         cur_list[b_idx] = best_g_lam
                         cur_key = best_g_key
@@ -2630,16 +2679,38 @@ def evaluate_block_l2_fold(
                     tail = [lam_hi] * tail_len
                     tail[off] = lam
                     seeded_anchors.append(base_lams + tuple(tail))
-        aug_lams, aug_oof, aug_evals, aug_failed_pts, aug_all_failed, aug_scales = _optimize_block_subset(
-            n_blocks, extra_anchors=seeded_anchors
-        )
+        picked_ratio_alpha: float | None = None
+        if block2_ratio_floor_alphas is not None and len(block2_ratio_floor_alphas) > 0:
+            alphas_sorted = sorted((float(a) for a in block2_ratio_floor_alphas), reverse=True)
+            best_alpha_res = None
+            aug_evals = 0
+            aug_failed_pts = 0
+            for alpha in alphas_sorted:
+                res_a = _optimize_block_subset(
+                    n_blocks, extra_anchors=seeded_anchors, ratio_floor_alpha=alpha
+                )
+                aug_evals += res_a[2]
+                aug_failed_pts += res_a[3]
+                loss_a = round(inner_balanced_log_loss(res_a[1], y[tr_idx]), 12)
+                if best_alpha_res is None or loss_a + 1e-12 < best_alpha_res[0]:
+                    best_alpha_res = (loss_a, alpha, res_a)
+            assert best_alpha_res is not None
+            _, picked_ratio_alpha, best_r = best_alpha_res
+            aug_lams, aug_oof, _, _, aug_all_failed, aug_scales = best_r
+        else:
+            aug_lams, aug_oof, aug_evals, aug_failed_pts, aug_all_failed, aug_scales = _optimize_block_subset(
+                n_blocks, extra_anchors=seeded_anchors
+            )
         guard_info = inner_cv_balanced_accuracy_1se_guard(
             base_oof,
             aug_oof,
             y[tr_idx],
             inner[tr_idx],
             se_mult=guard_se_mult,
+            min_oof_dll=guard_min_oof_dll,
+            require_ll_mean_pos=guard_require_ll_mean_pos,
         )
+        guard_info["ratio_floor_alpha"] = picked_ratio_alpha
         evaluated_candidates = base_evals + aug_evals
         inner_failed_points = base_failed_pts + aug_failed_pts
         if guard_info["admitted"]:

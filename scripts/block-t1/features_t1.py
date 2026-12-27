@@ -753,6 +753,10 @@ def fit_and_score_area4b_binary(
     block2_guard_1se: bool = True,
     guard_se_mult: float = 1.0,
     guarded_from_index: Optional[int] = None,
+    block2_ratio_guard: bool = False,
+    guard_min_oof_dll: float = 0.0,
+    guard_require_ll_mean_pos: bool = False,
+    block2_ratio_floor_alphas: Optional[Sequence[float]] = None,
 ) -> Area4BBinaryFitResult:
     """Fit Area 4B-v2 `block0_kg_plus_b1` (+ 1-SE guarded Block 2) + Wave 8D Platt/LSWC strictly on `train_idx`.
 
@@ -786,6 +790,10 @@ def fit_and_score_area4b_binary(
         if b2_idx is not None and b2_idx >= 1:
             eff_guard_idx = b2_idx
 
+    eff_se_mult = max(float(guard_se_mult), 1.5) if block2_ratio_guard else float(guard_se_mult)
+    eff_min_dll = max(float(guard_min_oof_dll), 0.010) if block2_ratio_guard else float(guard_min_oof_dll)
+    eff_req_ll_pos = True if block2_ratio_guard else bool(guard_require_ll_mean_pos)
+    eff_rf_alphas = (0.5, 1.0) if (block2_ratio_guard and block2_ratio_floor_alphas is None) else block2_ratio_floor_alphas
     fold_row, te_probs_raw, fit_state = pm_compare.evaluate_block_l2_fold(
         arm_specs,
         y_bool,
@@ -795,7 +803,10 @@ def fit_and_score_area4b_binary(
         search="auto",
         max_sweeps=3,
         guarded_from_index=eff_guard_idx,
-        guard_se_mult=guard_se_mult,
+        guard_se_mult=eff_se_mult,
+        guard_min_oof_dll=eff_min_dll,
+        guard_require_ll_mean_pos=eff_req_ll_pos,
+        block2_ratio_floor_alphas=eff_rf_alphas,
     )
     picked_lambdas = tuple(float(x) for x in fit_state["picked_lambdas"])
     active_indices = tuple(int(i) for i in fit_state.get("active_block_indices", tuple(range(len(arm_specs)))))
