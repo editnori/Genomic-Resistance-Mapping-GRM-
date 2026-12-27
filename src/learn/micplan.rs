@@ -2039,6 +2039,10 @@ fn permute_bitmatrix_columns_within_split(
     }
 }
 
+/// One inner-CV Stage-1 `b01` fit cached for guarded K31 residual screening:
+/// `(inner_fit, inner_es, inner_val, base_margin)`.
+type InnerStage1Fit = (Bits, Bits, Bits, Vec<f64>);
+
 struct FoldCtx<'a> {
     x: &'a BitMatrix,
     program_x: Option<&'a BitMatrix>,
@@ -3445,7 +3449,7 @@ impl FoldCtx<'_> {
                         Ok((inner_folds, oof_grouping)) => {
                             let n_cols = self.x.cols;
                             let mut base_oof = vec![f64::NAN; n_cols];
-                            let mut inner_stage1_fits: Vec<Option<(Bits, Bits, Bits, Vec<f64>)>> =
+                            let mut inner_stage1_fits: Vec<Option<InnerStage1Fit>> =
                                 Vec::with_capacity(inner_folds.len());
 
                             for (j, inner_val) in inner_folds.iter().enumerate() {
