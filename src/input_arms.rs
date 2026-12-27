@@ -389,12 +389,14 @@ pub fn read_table(text: &str, column: Column, rows: Rows) -> Result<BTreeSet<Str
     Ok(out)
 }
 
-/// One genome's Block-0 + Block-1 AMRFinderPlus feature set (`b01`):
+/// One genome's Block-0 + Block-1 AMRFinderPlus feature set (`b01`), matching
+/// `scripts/block-t1/features_t1.py`:
 /// - Block 1: `sym::<symbol>`, plus Layer-2 `intact::<symbol>` / `disrupt::<symbol>`;
-/// - Block 0: `/`-split `sub::<subclass>` and `class::<class>` rollups, plus
-///   drug-specific known-gene indicators (`rule::program_known_gene`,
-///   `rule::program_drug_hits_ge2`, `rule::program_point_drug_match`,
-///   `rule::program_gene_drug_match`) evaluated via `catalog::drug_rule` & `explain_v2`.
+/// - Block 0: `/`-split `sub::<subclass>` rollups, plus drug-specific known-gene
+///   indicators (`rule::program_known_gene`, `rule::program_drug_hits_ge2`,
+///   `rule::program_point_drug_match`, `rule::program_gene_drug_match`) evaluated
+///   via `catalog::drug_rule`, `counts_for_v2`, and `explain_v2` (which read both
+///   `Class` and `Subclass` without emitting coarse `class::` rollup features).
 pub fn read_table_b01(
     text: &str,
     rows: Rows,

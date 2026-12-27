@@ -4428,6 +4428,45 @@ pub fn fit_plan_with_b01_options(
             .iter_mut()
             .for_each(|p| *p = None);
     }
+    for (arm, slot, preds, latent) in [
+        (
+            Arm::OofAugLagEnsB01OrigVal,
+            &mut out.oof_auglag_ens_b01_origval_unavailable,
+            &mut out.oof_auglag_ens_b01_origval,
+            &mut out.oof_auglag_ens_b01_origval_latent,
+        ),
+        (
+            Arm::OofAugLagEnsB01,
+            &mut out.oof_auglag_ens_b01_unavailable,
+            &mut out.oof_auglag_ens_b01,
+            &mut out.oof_auglag_ens_b01_latent,
+        ),
+        (
+            Arm::OofAugLagEnsB01K31Guarded,
+            &mut out.oof_auglag_ens_b01_k31_guarded_unavailable,
+            &mut out.oof_auglag_ens_b01_k31_guarded,
+            &mut out.oof_auglag_ens_b01_k31_guarded_latent,
+        ),
+        (
+            Arm::OofAugLagEnsB01K31Shuffled,
+            &mut out.oof_auglag_ens_b01_k31_shuffled_unavailable,
+            &mut out.oof_auglag_ens_b01_k31_shuffled,
+            &mut out.oof_auglag_ens_b01_k31_shuffled_latent,
+        ),
+    ] {
+        if arms.contains(&arm)
+            && slot.is_none()
+            && tested
+                .iter()
+                .any(|&i| !latent[i].is_some_and(f64::is_finite))
+        {
+            *slot = Some("a latent prediction is not a finite number".into());
+            preds.iter_mut().for_each(|p| *p = None);
+        }
+        if slot.is_some() {
+            latent.iter_mut().for_each(|p| *p = None);
+        }
+    }
     if tested.is_empty() {
         out.unavailable = Some("the plan tests no genome with an MIC".into());
     }

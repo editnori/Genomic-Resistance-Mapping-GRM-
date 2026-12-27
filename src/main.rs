@@ -3427,7 +3427,7 @@ enum MicArmArg {
     /// Wave 2B ablation: Block-0+1 (`b01`) with original 0.25 censored validation weight.
     #[value(name = "oof-auglag-ens-b01-origval")]
     OofAugLagEnsB01OrigVal,
-    /// Wave 2B Upgrade 1: Block-0 (`sub::` + `class::` + known-gene) + Block-1 3-head ensemble
+    /// Wave 2B Upgrade 1: Block-0 (`sub::` + known-gene rules) + Block-1 3-head ensemble
     /// with symmetric censored-tail validation weighting and all-row inner-OOF interval-NLL sigma.
     #[value(name = "oof-auglag-ens-b01")]
     OofAugLagEnsB01,
