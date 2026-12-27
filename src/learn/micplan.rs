@@ -50,6 +50,7 @@
 
 use super::eval::{EvalConfig, Role, draw_seed};
 use super::gbt::{self, GbtParams, Objective};
+use super::mic_aft_hetero;
 use super::mic_aft_linear::{self, AFT_LINEAR_LAMBDAS};
 use super::tobit_mic::{
     self, BREAKPOINT_SHIFTS, BreakpointShiftMetrics, CrossedReConfig, TOBIT_LAMBDAS,
@@ -108,6 +109,7 @@ pub enum Arm {
     Aft,
     AftAmr,
     LinearAftAmr,
+    HeteroAftAmr,
     AmrPlusK31Resid,
     Tobit,
     TobitAmr,
@@ -144,7 +146,11 @@ impl Arm {
     pub fn requires_program_tables(self) -> bool {
         matches!(
             self,
-            Arm::AftAmr | Arm::LinearAftAmr | Arm::AmrPlusK31Resid | Arm::TobitAmr
+            Arm::AftAmr
+                | Arm::LinearAftAmr
+                | Arm::HeteroAftAmr
+                | Arm::AmrPlusK31Resid
+                | Arm::TobitAmr
         )
     }
 
@@ -252,6 +258,21 @@ pub struct LinearAftAmrFold {
     pub iterations: usize,
     pub val_nll: f64,
     pub test_nll: f64,
+    pub holdout: HoldoutInfo,
+}
+
+/// One fold's summary for `hetero-aft-amr` (heteroscedastic L2 Logistic-AFT
+/// linear model on AMRFinderPlus program features).
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct HeteroAftAmrFold {
+    pub candidates: usize,
+    pub features_used: usize,
+    pub lambda_mu: f64,
+    pub lambda_sigma: f64,
+    pub iterations: usize,
+    pub val_nll: f64,
+    pub test_nll: f64,
+    pub mean_test_sigma: f64,
     pub holdout: HoldoutInfo,
 }
 
@@ -476,6 +497,8 @@ pub struct FoldFit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linear_aft_amr: Option<LinearAftAmrFold>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hetero_aft_amr: Option<HeteroAftAmrFold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amr_plus_k31_resid: Option<ResidualAftFold>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tobit: Option<TobitFold>,
@@ -578,6 +601,12 @@ pub struct TestedMic {
     /// The AMRFinderPlus-backed additive L2 Logistic-AFT linear prediction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linear_aft_amr: Option<f64>,
+    /// The AMRFinderPlus-backed heteroscedastic Logistic-AFT location prediction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hetero_aft_amr: Option<f64>,
+    /// The AMRFinderPlus-backed heteroscedastic Logistic-AFT per-isolate scale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hetero_aft_amr_sigma: Option<f64>,
     /// The two-stage `aft-amr` + K31 residual AFT hybrid prediction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amr_plus_k31_resid: Option<f64>,
@@ -645,6 +674,7 @@ pub struct PlanFit {
     pub aft_unavailable: Option<String>,
     pub aft_amr_unavailable: Option<String>,
     pub linear_aft_amr_unavailable: Option<String>,
+    pub hetero_aft_amr_unavailable: Option<String>,
     pub amr_plus_k31_resid_unavailable: Option<String>,
     pub tobit_unavailable: Option<String>,
     pub tobit_amr_unavailable: Option<String>,
@@ -670,6 +700,8 @@ pub struct PlanFit {
     pub aft: Vec<Option<f64>>,
     pub aft_amr: Vec<Option<f64>>,
     pub linear_aft_amr: Vec<Option<f64>>,
+    pub hetero_aft_amr: Vec<Option<f64>>,
+    pub hetero_aft_amr_sigma: Vec<Option<f64>>,
     pub amr_plus_k31_resid: Vec<Option<f64>>,
     pub tobit: Vec<Option<f64>>,
     pub tobit_amr: Vec<Option<f64>>,
@@ -710,6 +742,8 @@ impl PlanFit {
                     aft: self.aft[i],
                     aft_amr: self.aft_amr[i],
                     linear_aft_amr: self.linear_aft_amr[i],
+                    hetero_aft_amr: self.hetero_aft_amr[i],
+                    hetero_aft_amr_sigma: self.hetero_aft_amr_sigma[i],
                     amr_plus_k31_resid: self.amr_plus_k31_resid[i],
                     tobit: self.tobit[i],
                     tobit_amr: self.tobit_amr[i],
@@ -786,6 +820,7 @@ pub fn refused(why: String, arms: &[Arm], mic: &[Option<Mic>], roles: &[Role]) -
         aft_unavailable: None,
         aft_amr_unavailable: None,
         linear_aft_amr_unavailable: None,
+        hetero_aft_amr_unavailable: None,
         amr_plus_k31_resid_unavailable: None,
         tobit_unavailable: None,
         tobit_amr_unavailable: None,
@@ -813,6 +848,8 @@ pub fn refused(why: String, arms: &[Arm], mic: &[Option<Mic>], roles: &[Role]) -
         aft: vec![None; n],
         aft_amr: vec![None; n],
         linear_aft_amr: vec![None; n],
+        hetero_aft_amr: vec![None; n],
+        hetero_aft_amr_sigma: vec![None; n],
         amr_plus_k31_resid: vec![None; n],
         tobit: vec![None; n],
         tobit_amr: vec![None; n],
@@ -2065,6 +2102,7 @@ struct GroupedWant {
     aft: bool,
     aft_amr: bool,
     linear_aft_amr: bool,
+    hetero_aft_amr: bool,
     amr_plus_k31_resid: bool,
     tobit: bool,
     tobit_amr: bool,
@@ -2086,6 +2124,7 @@ impl GroupedWant {
             || self.aft
             || self.aft_amr
             || self.linear_aft_amr
+            || self.hetero_aft_amr
             || self.amr_plus_k31_resid
             || self.tobit
             || self.tobit_amr
@@ -2227,6 +2266,9 @@ impl FoldCtx<'_> {
                 }
                 if want.linear_aft_amr {
                     out.linear_aft_amr_unavailable = Some(msg.clone());
+                }
+                if want.hetero_aft_amr {
+                    out.hetero_aft_amr_unavailable = Some(msg.clone());
                 }
                 if want.amr_plus_k31_resid {
                     out.amr_plus_k31_resid_unavailable = Some(msg.clone());
@@ -2451,6 +2493,7 @@ impl FoldCtx<'_> {
         }
         let need_amr = want.aft_amr
             || want.linear_aft_amr
+            || want.hetero_aft_amr
             || want.amr_plus_k31_resid
             || want.tobit_amr
             || tobit_re_uses_amr
@@ -2466,7 +2509,8 @@ impl FoldCtx<'_> {
             let need_amr_screen = want.aft_amr
                 || want.amr_plus_k31_resid
                 || wave9a_uses_amr
-                || (want.linear_aft_amr && amr_cx.rows > self.cfg.screened_features)
+                || ((want.linear_aft_amr || want.hetero_aft_amr)
+                    && amr_cx.rows > self.cfg.screened_features)
                 || (want.tobit_amr && amr_cx.rows > self.cfg.screened_features)
                 || (tobit_re_uses_amr && amr_cx.rows > re_fixed_cap);
             need_amr_screen.then(|| {
@@ -2744,6 +2788,58 @@ impl FoldCtx<'_> {
                             "fold {f}'s Tobit-AMR fits produced no converged finite model"
                         ));
                     }
+                }
+            }
+            if want.hetero_aft_amr {
+                let het_feats: Vec<u32> = if amr_cx.rows > self.cfg.screened_features {
+                    amr_screen.as_ref().unwrap().0.clone()
+                } else {
+                    (0..amr_cx.rows as u32).collect()
+                };
+                let (model, val_nll) = mic_aft_hetero::select_and_fit_hetero_aft(
+                    amr_cx,
+                    self.value,
+                    self.censor,
+                    train,
+                    &fit_m,
+                    &val,
+                    &het_feats,
+                );
+                let test_nll = model.mean_nll(amr_cx, self.value, self.censor, test);
+                let (pred_mu, pred_sig) = model.predict_mu_sigma(amr_cx);
+                let preds_valid = val_nll.is_finite()
+                    && test_nll.is_finite()
+                    && test.iter_ones().all(|i| {
+                        pred_mu[i].is_finite() && pred_sig[i].is_finite() && pred_sig[i] > 0.0
+                    });
+                if preds_valid {
+                    let mut sig_sum = 0.0;
+                    let mut sig_n = 0usize;
+                    for i in test.iter_ones() {
+                        out.hetero_aft_amr[i] = Some(pred_mu[i]);
+                        out.hetero_aft_amr_sigma[i] = Some(pred_sig[i]);
+                        sig_sum += pred_sig[i];
+                        sig_n += 1;
+                    }
+                    fold.hetero_aft_amr = Some(HeteroAftAmrFold {
+                        candidates: amr_cx.rows,
+                        features_used: model.features.len(),
+                        lambda_mu: model.lambda_mu,
+                        lambda_sigma: model.lambda_sigma,
+                        iterations: model.iterations,
+                        val_nll,
+                        test_nll,
+                        mean_test_sigma: if sig_n == 0 {
+                            0.0
+                        } else {
+                            sig_sum / sig_n as f64
+                        },
+                        holdout: holdout_info.clone(),
+                    });
+                } else {
+                    out.hetero_aft_amr_unavailable = Some(format!(
+                        "fold {f}'s hetero AFT-AMR fit produced non-finite NLL or non-positive scale"
+                    ));
                 }
             }
         }
@@ -4022,6 +4118,7 @@ pub fn fit_plan_with_b01_options(
         aft_unavailable: None,
         aft_amr_unavailable: None,
         linear_aft_amr_unavailable: None,
+        hetero_aft_amr_unavailable: None,
         amr_plus_k31_resid_unavailable: None,
         tobit_unavailable: None,
         tobit_amr_unavailable: None,
@@ -4046,6 +4143,8 @@ pub fn fit_plan_with_b01_options(
         aft: vec![None; n],
         aft_amr: vec![None; n],
         linear_aft_amr: vec![None; n],
+        hetero_aft_amr: vec![None; n],
+        hetero_aft_amr_sigma: vec![None; n],
         amr_plus_k31_resid: vec![None; n],
         tobit: vec![None; n],
         tobit_amr: vec![None; n],
@@ -4078,6 +4177,7 @@ pub fn fit_plan_with_b01_options(
         for (arm, slot) in [
             (Arm::AftAmr, &mut out.aft_amr_unavailable),
             (Arm::LinearAftAmr, &mut out.linear_aft_amr_unavailable),
+            (Arm::HeteroAftAmr, &mut out.hetero_aft_amr_unavailable),
             (
                 Arm::AmrPlusK31Resid,
                 &mut out.amr_plus_k31_resid_unavailable,
@@ -4185,6 +4285,7 @@ pub fn fit_plan_with_b01_options(
                 (Arm::Aft, &mut out.aft_unavailable),
                 (Arm::AftAmr, &mut out.aft_amr_unavailable),
                 (Arm::LinearAftAmr, &mut out.linear_aft_amr_unavailable),
+                (Arm::HeteroAftAmr, &mut out.hetero_aft_amr_unavailable),
                 (
                     Arm::AmrPlusK31Resid,
                     &mut out.amr_plus_k31_resid_unavailable,
@@ -4268,6 +4369,8 @@ pub fn fit_plan_with_b01_options(
             aft_amr: arms.contains(&Arm::AftAmr) && out.aft_amr_unavailable.is_none(),
             linear_aft_amr: arms.contains(&Arm::LinearAftAmr)
                 && out.linear_aft_amr_unavailable.is_none(),
+            hetero_aft_amr: arms.contains(&Arm::HeteroAftAmr)
+                && out.hetero_aft_amr_unavailable.is_none(),
             amr_plus_k31_resid: arms.contains(&Arm::AmrPlusK31Resid)
                 && out.amr_plus_k31_resid_unavailable.is_none(),
             tobit: arms.contains(&Arm::Tobit) && out.tobit_unavailable.is_none(),
@@ -4318,6 +4421,11 @@ pub fn fit_plan_with_b01_options(
             Arm::LinearAftAmr,
             &mut out.linear_aft_amr_unavailable,
             &mut out.linear_aft_amr,
+        ),
+        (
+            Arm::HeteroAftAmr,
+            &mut out.hetero_aft_amr_unavailable,
+            &mut out.hetero_aft_amr,
         ),
         (
             Arm::AmrPlusK31Resid,
@@ -4470,6 +4578,21 @@ pub fn fit_plan_with_b01_options(
         if slot.is_some() {
             latent.iter_mut().for_each(|p| *p = None);
         }
+    }
+    if arms.contains(&Arm::HeteroAftAmr)
+        && out.hetero_aft_amr_unavailable.is_none()
+        && tested.iter().any(|&i| {
+            !out.hetero_aft_amr[i].is_some_and(f64::is_finite)
+                || !out.hetero_aft_amr_sigma[i].is_some_and(|s| s.is_finite() && s > 0.0)
+        })
+    {
+        out.hetero_aft_amr_unavailable =
+            Some("a hetero AFT-AMR location or positive scale prediction is missing".into());
+    }
+    if out.hetero_aft_amr_unavailable.is_some() || !arms.contains(&Arm::HeteroAftAmr) {
+        out.hetero_aft_amr.iter_mut().for_each(|p| *p = None);
+        out.hetero_aft_amr_sigma.iter_mut().for_each(|p| *p = None);
+        out.folds.iter_mut().for_each(|fl| fl.hetero_aft_amr = None);
     }
     if tested.is_empty() {
         out.unavailable = Some("the plan tests no genome with an MIC".into());
@@ -7877,6 +8000,147 @@ mod tests {
         for key in ["oof_auglag_ens_b1", "oof_auglag_ens_b1_latent"] {
             assert!(!b1_fold_json.contains(key), "b1 fold JSON leaked {key}");
             assert!(!b1_tested_json.contains(key), "b1 tested JSON leaked {key}");
+        }
+    }
+
+    /// `hetero-aft-amr` emits finite per-sample location (`hetero_aft_amr`)
+    /// and positive scale (`hetero_aft_amr_sigma`) predictions whose per-row
+    /// recomputed interval NLL matches each fold's reported `test_nll`.
+    #[test]
+    fn hetero_aft_amr_fits_per_sample_sigma_and_matches_recomputed_nll() {
+        let plan = residual_plan();
+        let fit = plan.fit(&[Arm::HeteroAftAmr], &plan.mics);
+        assert_eq!(fit.hetero_aft_amr_unavailable, None);
+        let tested = fit.tested(&plan.mics, &plan.y);
+        assert!(!tested.is_empty());
+        for (f, fold) in fit.folds.iter().enumerate() {
+            let hf = fold
+                .hetero_aft_amr
+                .as_ref()
+                .expect("hetero_aft_amr fold metadata");
+            assert!(hf.lambda_mu > 0.0 && hf.lambda_sigma > 0.0);
+            assert!(hf.val_nll.is_finite() && hf.val_nll > 0.0);
+            assert!(hf.mean_test_sigma > 0.0 && hf.test_nll.is_finite());
+            let mine: Vec<&TestedMic> = tested.iter().filter(|r| r.fold == f).collect();
+            let mut nll_sum = 0.0;
+            for r in &mine {
+                let mu = r.hetero_aft_amr.expect("hetero_aft_amr mu");
+                let sig = r.hetero_aft_amr_sigma.expect("hetero_aft_amr_sigma");
+                assert!(mu.is_finite() && sig.is_finite() && sig > 0.0);
+                nll_sum += gbt::aft_interval_nll(mu, r.log2 as f64, r.censor, sig);
+            }
+            let recomputed = nll_sum / mine.len() as f64;
+            assert!(
+                (recomputed - hf.test_nll).abs() < 1e-10,
+                "fold {f}: recomputed={recomputed} vs reported={}",
+                hf.test_nll
+            );
+        }
+    }
+
+    /// Legacy `--exp-mic` arms omit `hetero_aft_amr` and `hetero_aft_amr_sigma`
+    /// from serialized fold and tested JSON records.
+    #[test]
+    fn legacy_micplan_json_omits_hetero_arm_fields() {
+        let plan = residual_plan();
+        let fit = plan.fit(&[Arm::LinearAftAmr], &plan.mics);
+        assert_eq!(fit.hetero_aft_amr_unavailable, None);
+        assert!(fit.hetero_aft_amr.iter().all(Option::is_none));
+        assert!(fit.hetero_aft_amr_sigma.iter().all(Option::is_none));
+        assert!(fit.folds.iter().all(|f| f.hetero_aft_amr.is_none()));
+        let folds_val: serde_json::Value =
+            serde_json::to_value(&fit.folds).expect("serialize folds");
+        let tested_val: serde_json::Value =
+            serde_json::to_value(fit.tested(&plan.mics, &plan.y)).expect("serialize tested");
+        for fl in folds_val.as_array().unwrap() {
+            assert!(fl.get("hetero_aft_amr").is_none());
+        }
+        for row in tested_val.as_array().unwrap() {
+            assert!(row.get("hetero_aft_amr").is_none());
+            assert!(row.get("hetero_aft_amr_sigma").is_none());
+        }
+    }
+
+    /// A late fold failure in `hetero-aft-amr` clears BOTH location and scale
+    /// vectors and every fold's `hetero_aft_amr` diagnostic so no orphan scale
+    /// values or partial fold diagnostics survive into serialized output.
+    #[test]
+    fn hetero_aft_amr_late_failure_clears_location_scale_and_fold_diagnostics() {
+        let plan = residual_plan();
+        // First verify the missing-program unavailability path leaves location,
+        // scale, and per-fold diagnostics uniformly absent.
+        let no_prog_fit = fit_plan_with_programs(
+            &plan.k31_x,
+            &plan.y,
+            &plan.mics,
+            &plan.roles,
+            5,
+            3,
+            &plan.cfg,
+            &[Arm::HeteroAftAmr],
+            Some(&plan.grouping()),
+            None,
+        );
+        assert!(no_prog_fit.hetero_aft_amr_unavailable.is_some());
+        assert!(no_prog_fit.hetero_aft_amr.iter().all(Option::is_none));
+        assert!(no_prog_fit.hetero_aft_amr_sigma.iter().all(Option::is_none));
+        assert!(no_prog_fit.folds.iter().all(|f| f.hetero_aft_amr.is_none()));
+        for row in no_prog_fit.tested(&plan.mics, &plan.y) {
+            assert_eq!(row.hetero_aft_amr, None);
+            assert_eq!(row.hetero_aft_amr_sigma, None);
+        }
+
+        // Also test genuine late-fold failure: fold 0 has test={0} and train={1..n}
+        // (populates location, scale, and fold 0 diagnostics), while fold 1 has
+        // test={1..n} and train={0} (only 1 training MIC genome, so grouped
+        // holdout fails late on fold 1). First confirm fold 0 alone succeeds and
+        // populates all three outputs, then run the 2-fold plan and verify late
+        // failure clears location, scale, and fold 0 diagnostics together.
+        let n = plan.k31_x.cols;
+        assert!(n >= 10);
+        let mut fold0_only_roles = vec![Role::Train; n];
+        fold0_only_roles[0] = Role::Test(0);
+        let fold0_ok = fit_plan_with_programs(
+            &plan.k31_x,
+            &plan.y,
+            &plan.mics,
+            &fold0_only_roles,
+            1,
+            3,
+            &plan.cfg,
+            &[Arm::HeteroAftAmr],
+            Some(&plan.grouping()),
+            Some(&plan.amr_x),
+        );
+        assert!(fold0_ok.hetero_aft_amr_unavailable.is_none());
+        assert!(fold0_ok.hetero_aft_amr[0].is_some());
+        assert!(fold0_ok.hetero_aft_amr_sigma[0].is_some());
+        assert!(fold0_ok.folds[0].hetero_aft_amr.is_some());
+
+        let mut late_fail_roles = vec![Role::Test(1); n];
+        late_fail_roles[0] = Role::Test(0);
+        let late_fit = fit_plan_with_programs(
+            &plan.k31_x,
+            &plan.y,
+            &plan.mics,
+            &late_fail_roles,
+            2,
+            3,
+            &plan.cfg,
+            &[Arm::HeteroAftAmr],
+            Some(&plan.grouping()),
+            Some(&plan.amr_x),
+        );
+        assert!(
+            late_fit.hetero_aft_amr_unavailable.is_some(),
+            "fold 1 with a single training MIC genome must mark hetero-aft-amr unavailable"
+        );
+        assert!(late_fit.hetero_aft_amr.iter().all(Option::is_none));
+        assert!(late_fit.hetero_aft_amr_sigma.iter().all(Option::is_none));
+        assert!(late_fit.folds.iter().all(|f| f.hetero_aft_amr.is_none()));
+        for row in late_fit.tested(&plan.mics, &plan.y) {
+            assert_eq!(row.hetero_aft_amr, None);
+            assert_eq!(row.hetero_aft_amr_sigma, None);
         }
     }
 }

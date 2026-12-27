@@ -31,6 +31,8 @@ import hashlib
 import importlib.util
 import io
 import json
+import math
+import re
 import sys
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -1443,6 +1445,154 @@ class Spatial3DKernelEncoder:
         return h.hexdigest()
 
 
+def _parse_npy_v3_header(hdr_buf: io.BytesIO) -> tuple[tuple[int, ...], bool, np.dtype]:
+    """Strictly parse a NumPy .npy format 3.0 header without private helpers.
+
+    Supported subset (2D numeric arrays verified downstream):
+    - Header length uint32 LE <= 10,000 bytes, exact body length present.
+    - Terminal ASCII LF (0x0A) with ASCII space (0x20) padding only after `}`.
+    - Exact Python dict literal containing keys {'descr', 'fortran_order', 'shape'},
+      no duplicate keys, no escape sequences, no non-ASCII whitespace.
+    - `fortran_order` strictly `True` or `False` followed by delimiter.
+    - `shape` strict Python tuple of ASCII decimal non-negative integer literals
+      (`0` or `[1-9][0-9]*`, rejecting leading zeros and non-ASCII digits),
+      requiring a trailing comma on 1-tuples (rejecting bare `(1)`).
+    """
+    len_bytes = hdr_buf.read(4)
+    if len(len_bytes) != 4:
+        raise ValueError("truncated v3 header length")
+    header_len = int.from_bytes(len_bytes, "little")
+    if header_len == 0 or header_len > 10_000:
+        raise ValueError("v3 header length out of bounds")
+    raw_header = hdr_buf.read(header_len)
+    if len(raw_header) != header_len:
+        raise ValueError("truncated v3 header body")
+    if not raw_header.endswith(b"\n"):
+        raise ValueError("v3 header must end with terminal LF")
+    # Per .npy v3 spec, only ASCII space (0x20) padding may appear before terminal LF.
+    body_bytes = raw_header[:-1]
+    pad_idx = len(body_bytes)
+    while pad_idx > 0 and body_bytes[pad_idx - 1] == 0x20:
+        pad_idx -= 1
+    text = body_bytes[:pad_idx].decode("utf-8")
+    n = len(text)
+    if n < 2 or text[0] != "{" or text[-1] != "}":
+        raise ValueError("invalid v3 header mapping")
+
+    pos = 1
+
+    def skip_ws() -> None:
+        nonlocal pos
+        while pos < n - 1 and text[pos] in " \t":
+            pos += 1
+
+    def read_str() -> str:
+        nonlocal pos
+        skip_ws()
+        if pos >= n - 1 or text[pos] not in ("'", '"'):
+            raise ValueError("expected quoted string in v3 header")
+        quote = text[pos]
+        pos += 1
+        start = pos
+        while pos < n - 1 and text[pos] != quote:
+            if text[pos] == "\\":
+                raise ValueError("escape sequences not permitted in v3 header strings")
+            pos += 1
+        if pos >= n - 1 or text[pos] != quote:
+            raise ValueError("unterminated string in v3 header")
+        val = text[start:pos]
+        pos += 1
+        return val
+
+    def read_ascii_uint() -> int:
+        nonlocal pos
+        skip_ws()
+        start = pos
+        while pos < n - 1 and "0" <= text[pos] <= "9":
+            pos += 1
+        if pos == start:
+            raise ValueError("expected ASCII decimal integer in v3 shape")
+        tok = text[start:pos]
+        if len(tok) > 1 and tok[0] == "0":
+            raise ValueError("leading zeros are not valid Python integer literals in v3 shape")
+        return int(tok)
+
+    def read_shape() -> tuple[int, ...]:
+        nonlocal pos
+        skip_ws()
+        if pos >= n - 1 or text[pos] != "(":
+            raise ValueError("expected shape tuple in v3 header")
+        pos += 1
+        dims: list[int] = []
+        skip_ws()
+        if pos < n - 1 and text[pos] == ")":
+            pos += 1
+            return ()
+        seen_comma = False
+        while True:
+            dims.append(read_ascii_uint())
+            skip_ws()
+            if pos >= n - 1:
+                raise ValueError("unterminated shape tuple in v3 header")
+            if text[pos] == ")":
+                if len(dims) == 1 and not seen_comma:
+                    raise ValueError("1-tuple in v3 shape requires a trailing comma")
+                pos += 1
+                break
+            if text[pos] != ",":
+                raise ValueError("expected comma or closing paren in v3 shape")
+            seen_comma = True
+            pos += 1
+            skip_ws()
+            if pos < n - 1 and text[pos] == ")":
+                pos += 1
+                break
+        return tuple(dims)
+
+    seen: dict[str, Any] = {}
+    while True:
+        skip_ws()
+        if pos >= n - 1:
+            break
+        key = read_str()
+        if key in seen:
+            raise ValueError("duplicate key in v3 header")
+        if key not in ("descr", "fortran_order", "shape"):
+            raise ValueError("unexpected key in v3 header")
+        skip_ws()
+        if pos >= n - 1 or text[pos] != ":":
+            raise ValueError("expected colon after key in v3 header")
+        pos += 1
+        skip_ws()
+        if key == "descr":
+            seen[key] = read_str()
+        elif key == "fortran_order":
+            if text.startswith("True", pos):
+                seen[key] = True
+                pos += 4
+            elif text.startswith("False", pos):
+                seen[key] = False
+                pos += 5
+            else:
+                raise ValueError("invalid fortran_order value in v3 header")
+        else:
+            seen[key] = read_shape()
+        skip_ws()
+        if pos >= n - 1:
+            break
+        if text[pos] != ",":
+            raise ValueError("expected comma between v3 header entries")
+        pos += 1
+        skip_ws()
+        if pos >= n - 1:
+            break
+
+    if set(seen.keys()) != {"descr", "fortran_order", "shape"}:
+        raise ValueError("missing required keys in v3 header")
+    dtype = np_format.descr_to_dtype(seen["descr"])
+    return seen["shape"], seen["fortran_order"], dtype
+
+
 def _validate_npy_header(
     npy_bytes: bytes,
     expected_shape: tuple[int, int],
@@ -1459,12 +1609,7 @@ def _validate_npy_header(
             elif version == (2, 0):
                 shape, fortran_order, dtype = np_format.read_array_header_2_0(hdr_buf)
             elif version == (3, 0):
-                reader = getattr(np_format, "_read_array_header", None)
-                if reader is None:
-                    reader = np_format.read_array_header_2_0.__globals__.get("_read_array_header")
-                if reader is None:
-                    raise FeatureError("values_npy uses an unsupported .npy format version")
-                shape, fortran_order, dtype = reader(hdr_buf, version=(3, 0))
+                shape, fortran_order, dtype = _parse_npy_v3_header(hdr_buf)
             else:
                 raise FeatureError("values_npy uses an unsupported .npy format version")
             header_end_pos = hdr_buf.tell()
@@ -2090,3 +2235,336 @@ class SaProtAdapter(FoundationScoreAdapter):
         obj = super().snapshot()
         obj.__class__ = SaProtAdapter
         return obj
+
+
+# Canonical 20 amino-acid alphabet and standard physicochemical constants
+# (substitution matrix scores, Kyte-Doolittle hydropathy, Zamyatnin side-chain
+# volume, approximate net charge at physiological pH, and Grantham components).
+_RESIDUE_ALPHABET: tuple[str, ...] = (
+    "A", "R", "N", "D", "C", "Q", "E", "G", "H", "I",
+    "L", "K", "M", "F", "P", "S", "T", "W", "Y", "V",
+)
+_RESIDUE_INDEX: dict[str, int] = {aa: idx for idx, aa in enumerate(_RESIDUE_ALPHABET)}
+
+_SUBSTITUTION_MATRIX: tuple[tuple[int, ...], ...] = (
+    ( 4, -1, -2, -2,  0, -1, -1,  0, -2, -1, -1, -1, -1, -2, -1,  1,  0, -3, -2,  0),
+    (-1,  5,  0, -2, -3,  1,  0, -2,  0, -3, -2,  2, -1, -3, -2, -1, -1, -3, -2, -3),
+    (-2,  0,  6,  1, -3,  0,  0,  0,  1, -3, -3,  0, -2, -3, -2,  1,  0, -4, -2, -3),
+    (-2, -2,  1,  6, -3,  0,  2, -1, -1, -3, -4, -1, -3, -3, -1,  0, -1, -4, -3, -3),
+    ( 0, -3, -3, -3,  9, -3, -4, -3, -3, -1, -1, -3, -1, -2, -3, -1, -1, -2, -2, -1),
+    (-1,  1,  0,  0, -3,  5,  2, -2,  0, -3, -2,  1,  0, -3, -1,  0, -1, -2, -1, -2),
+    (-1,  0,  0,  2, -4,  2,  5, -2,  0, -3, -3,  1, -2, -3, -1,  0, -1, -3, -2, -2),
+    ( 0, -2,  0, -1, -3, -2, -2,  6, -2, -4, -4, -2, -3, -3, -2,  0, -2, -2, -3, -3),
+    (-2,  0,  1, -1, -3,  0,  0, -2,  8, -3, -3, -1, -2, -1, -2, -1, -2, -2,  2, -3),
+    (-1, -3, -3, -3, -1, -3, -3, -4, -3,  4,  2, -3,  1,  0, -3, -2, -1, -3, -1,  3),
+    (-1, -2, -3, -4, -1, -2, -3, -4, -3,  2,  4, -2,  2,  0, -3, -2, -1, -2, -1,  1),
+    (-1,  2,  0, -1, -3,  1,  1, -2, -1, -3, -2,  5, -1, -3, -1,  0, -1, -3, -2, -2),
+    (-1, -1, -2, -3, -1,  0, -2, -3, -2,  1,  2, -1,  5,  0, -2, -1, -1, -1, -1,  1),
+    (-2, -3, -3, -3, -2, -3, -3, -3, -1,  0,  0, -3,  0,  6, -4, -2, -2,  1,  3, -1),
+    (-1, -2, -2, -1, -3, -1, -1, -2, -2, -3, -3, -1, -2, -4,  7, -1, -1, -4, -3, -2),
+    ( 1, -1,  1,  0, -1,  0,  0,  0, -1, -2, -2,  0, -1, -2, -1,  4,  1, -3, -2, -2),
+    ( 0, -1,  0, -1, -1, -1, -1, -2, -2, -1, -1, -1, -1, -2, -1,  1,  5, -2, -2,  0),
+    (-3, -3, -4, -4, -2, -2, -3, -2, -2, -3, -2, -3, -1,  1, -4, -3, -2, 11,  2, -3),
+    (-2, -2, -2, -3, -2, -1, -2, -3,  2, -1, -1, -2, -1,  3, -3, -2, -2,  2,  7, -1),
+    ( 0, -3, -3, -3, -1, -2, -2, -3, -3,  3,  1, -2,  1, -1, -2, -2,  0, -3, -1,  4),
+)
+
+_HYDROPATHY: dict[str, float] = {
+    "A": 1.8, "R": -4.5, "N": -3.5, "D": -3.5, "C": 2.5,
+    "Q": -3.5, "E": -3.5, "G": -0.4, "H": -3.2, "I": 4.5,
+    "L": 3.8, "K": -3.9, "M": 1.9, "F": 2.8, "P": -1.6,
+    "S": -0.8, "T": -0.7, "W": -0.9, "Y": -1.3, "V": 4.2,
+}
+_SIDECHAIN_VOLUME: dict[str, float] = {
+    "A": 88.6, "R": 173.4, "N": 114.1, "D": 111.1, "C": 108.5,
+    "Q": 143.8, "E": 138.4, "G": 60.1, "H": 153.2, "I": 166.7,
+    "L": 166.7, "K": 168.6, "M": 162.9, "F": 189.9, "P": 112.7,
+    "S": 89.0, "T": 116.1, "W": 227.8, "Y": 193.6, "V": 140.0,
+}
+_NET_CHARGE: dict[str, float] = {
+    "A": 0.0, "R": 1.0, "N": 0.0, "D": -1.0, "C": 0.0,
+    "Q": 0.0, "E": -1.0, "G": 0.0, "H": 0.1, "I": 0.0,
+    "L": 0.0, "K": 1.0, "M": 0.0, "F": 0.0, "P": 0.0,
+    "S": 0.0, "T": 0.0, "W": 0.0, "Y": 0.0, "V": 0.0,
+}
+_GRANTHAM_COMPONENTS: dict[str, tuple[float, float, float]] = {
+    "A": (0.00, 8.1, 31.0), "R": (0.65, 10.5, 124.0), "N": (1.33, 11.6, 56.0),
+    "D": (1.38, 13.0, 54.0), "C": (2.75, 5.5, 55.0), "Q": (0.89, 10.5, 85.0),
+    "E": (0.92, 12.3, 83.0), "G": (0.74, 9.0, 3.0), "H": (0.58, 10.4, 96.0),
+    "I": (0.00, 5.2, 111.0), "L": (0.00, 4.9, 111.0), "K": (0.33, 11.3, 119.0),
+    "M": (0.00, 5.7, 105.0), "F": (0.00, 5.2, 132.0), "P": (0.39, 8.0, 32.5),
+    "S": (1.42, 9.2, 32.0), "T": (0.71, 8.6, 61.0), "W": (0.13, 5.4, 170.0),
+    "Y": (0.20, 6.2, 136.0), "V": (0.00, 5.9, 84.0),
+}
+_HELIX_BREAKERS: frozenset[str] = frozenset({"P", "G"})
+_AROMATIC_RESIDUES: frozenset[str] = frozenset({"F", "W", "Y", "H"})
+_SINGLE_AA_SUB_RE = re.compile(r"^([A-Z])(\d+)([A-Z])$")
+
+
+def substitution_biophysical_metrics(ref_residue: str, alt_residue: str) -> dict[str, float]:
+    """Compute deterministic biophysical deltas for a single amino-acid substitution."""
+    r = ref_residue.strip().upper()
+    a = alt_residue.strip().upper()
+    _need(r in _RESIDUE_INDEX and a in _RESIDUE_INDEX, "substitution residues must be canonical 20 amino acids")
+    sub_score = float(_SUBSTITUTION_MATRIX[_RESIDUE_INDEX[r]][_RESIDUE_INDEX[a]])
+    c1, p1, v1 = _GRANTHAM_COMPONENTS[r]
+    c2, p2, v2 = _GRANTHAM_COMPONENTS[a]
+    grantham = 50.723 * math.sqrt(
+        1.833 * ((c1 - c2) ** 2) + 0.1018 * ((p1 - p2) ** 2) + 0.000399 * ((v1 - v2) ** 2)
+    )
+    hydro_delta = _HYDROPATHY[a] - _HYDROPATHY[r]
+    vol_delta = _SIDECHAIN_VOLUME[a] - _SIDECHAIN_VOLUME[r]
+    charge_delta = _NET_CHARGE[a] - _NET_CHARGE[r]
+    helix_change = 1.0 if ((r in _HELIX_BREAKERS) != (a in _HELIX_BREAKERS)) else 0.0
+    aromatic_change = 1.0 if ((r in _AROMATIC_RESIDUES) != (a in _AROMATIC_RESIDUES)) else 0.0
+    return {
+        "sub_score": sub_score,
+        "grantham": grantham,
+        "abs_hydro_delta": abs(hydro_delta),
+        "abs_vol_delta": abs(vol_delta),
+        "abs_charge_delta": abs(charge_delta),
+        "helix_breaker_change": helix_change,
+        "aromatic_change": aromatic_change,
+    }
+
+
+class BiophysicalVariantEncoder:
+    """Fold-leak-free biophysical and predefined-region encoder for protein substitutions.
+
+    Summarizes amino-acid substitutions per target gene and per caller-supplied
+    functional region using continuous substitution scores, Grantham distance,
+    hydropathy/volume/charge shifts, helix-breaker flags, region proximity, and
+    an explicit `unseen_variant_count` channel (variants absent from training).
+    All vocabularies and standardization statistics are fitted strictly on
+    training isolates.
+    """
+
+    _LOCUS_CHANNELS: tuple[str, ...] = (
+        "variant_count",
+        "min_sub_score",
+        "max_grantham",
+        "max_abs_hydro_delta",
+        "max_abs_vol_delta",
+        "max_abs_charge_delta",
+        "helix_breaker_count",
+        "aromatic_change_count",
+        "min_region_distance",
+        "in_region_count",
+    )
+    _REGION_CHANNELS: tuple[str, ...] = (
+        "variant_count",
+        "min_sub_score",
+        "max_grantham",
+        "max_abs_charge_delta",
+        "helix_breaker_count",
+    )
+
+    def __init__(
+        self,
+        *,
+        target_genes: Iterable[str],
+        regions: Iterable[dict[str, Any]] = (),
+        standardize: bool = True,
+        default_far_distance: float = 100.0,
+    ) -> None:
+        genes = sorted({g.strip() for g in target_genes if isinstance(g, str) and g.strip()})
+        _need(bool(genes), "BiophysicalVariantEncoder requires non-empty target_genes")
+        self.target_genes: tuple[str, ...] = tuple(genes)
+        self._gene_set: frozenset[str] = frozenset(self.target_genes)
+        self.standardize = bool(standardize)
+        _need(
+            isinstance(default_far_distance, (int, float))
+            and not isinstance(default_far_distance, bool)
+            and math.isfinite(default_far_distance)
+            and default_far_distance > 0.0,
+            "default_far_distance must be finite and positive",
+        )
+        self.default_far_distance = float(default_far_distance)
+
+        parsed_regions: list[tuple[str, str, int, int]] = []
+        seen_reg: set[tuple[str, str]] = set()
+        for r_idx_in, reg in enumerate(regions):
+            _need(isinstance(reg, dict), f"region spec {r_idx_in} must be a dict")
+            gene = reg.get("gene")
+            rname = reg.get("region")
+            start = reg.get("start")
+            end = reg.get("end")
+            _need(isinstance(gene, str) and gene.strip() in self._gene_set, "region gene outside target_genes")
+            _need(isinstance(rname, str) and bool(rname.strip()), "region name must be non-empty string")
+            _need(_is_strict_int(start) and start >= 1, "region start must be integer >= 1")
+            _need(_is_strict_int(end) and end >= start, "region end must be integer >= start")
+            key = (gene.strip(), rname.strip())
+            _need(key not in seen_reg, "duplicate region specification")
+            seen_reg.add(key)
+            parsed_regions.append((key[0], key[1], start, end))
+        self.regions: tuple[tuple[str, str, int, int], ...] = tuple(sorted(parsed_regions))
+        self._gene_index = {g: i for i, g in enumerate(self.target_genes)}
+        self._regions_by_gene: dict[str, list[tuple[int, int, int]]] = {}
+        for r_idx, (g, _, start, end) in enumerate(self.regions):
+            self._regions_by_gene.setdefault(g, []).append((r_idx, start, end))
+
+        def _enc_tok(s: str) -> str:
+            return f"{len(s)}#{s}"
+
+        names: list[str] = []
+        for g in self.target_genes:
+            eg = _enc_tok(g)
+            for ch in self._LOCUS_CHANNELS:
+                names.append(f"biophys:{eg}:{ch}")
+        for g, rname, start, end in self.regions:
+            eg = _enc_tok(g)
+            er = _enc_tok(rname)
+            for ch in self._REGION_CHANNELS:
+                names.append(f"biophys_region:{eg}:{er}:{start}-{end}:{ch}")
+        names.append("unseen_variant_count")
+        _need(len(names) == len(set(names)), "duplicate biophysical feature names")
+        self.feature_names_: tuple[str, ...] = tuple(names)
+
+        self.fitted_: bool = False
+        self.seen_variants_: frozenset[tuple[str, str]] = frozenset()
+        self.mean_: np.ndarray | None = None
+        self.scale_: np.ndarray | None = None
+
+    @staticmethod
+    def _extract_substitution(entry: dict[str, Any]) -> tuple[str, str, int | None, str | None, str | None]:
+        gene, change, pos_start, _pos_end, _kind = _parse_variant_entry(entry)
+        ref_aa = entry.get("ref_aa")
+        alt_aa = entry.get("alt_aa")
+        if isinstance(ref_aa, str) and isinstance(alt_aa, str):
+            r, a = ref_aa.strip().upper(), alt_aa.strip().upper()
+            if r in _RESIDUE_INDEX and a in _RESIDUE_INDEX:
+                return gene, change, pos_start, r, a
+        match = _SINGLE_AA_SUB_RE.match(change)
+        if match is not None:
+            r, pos_str, a = match.group(1), match.group(2), match.group(3)
+            if r in _RESIDUE_INDEX and a in _RESIDUE_INDEX:
+                parsed_pos = pos_start if pos_start is not None else int(pos_str)
+                return gene, change, parsed_pos, r, a
+        return gene, change, pos_start, None, None
+
+    def _raw_matrix(
+        self,
+        isolates: Sequence[Sequence[dict[str, Any]]],
+        seen_vocab: frozenset[tuple[str, str]],
+    ) -> np.ndarray:
+        n = len(isolates)
+        n_g_ch = len(self._LOCUS_CHANNELS)
+        n_r_ch = len(self._REGION_CHANNELS)
+        reg_base = len(self.target_genes) * n_g_ch
+        unseen_col = len(self.feature_names_) - 1
+        X = np.zeros((n, len(self.feature_names_)), dtype=np.float64)
+        for gi in range(len(self.target_genes)):
+            X[:, gi * n_g_ch + 8] = self.default_far_distance
+
+        for row_i, iso in enumerate(isolates):
+            _need(isinstance(iso, (list, tuple)), f"isolate {row_i} of {n} variant list must be a list")
+            seen_in_row: set[tuple[str, str]] = set()
+            gene_has_sub = [False] * len(self.target_genes)
+            reg_has_sub = [False] * len(self.regions)
+            for entry in iso:
+                gene, change, pos, ref_aa, alt_aa = self._extract_substitution(entry)
+                if gene not in self._gene_set:
+                    continue
+                pair = (gene, change)
+                if pair in seen_in_row:
+                    continue
+                seen_in_row.add(pair)
+                if pair not in seen_vocab:
+                    X[row_i, unseen_col] += 1.0
+                if ref_aa is None or alt_aa is None:
+                    continue
+                metrics = substitution_biophysical_metrics(ref_aa, alt_aa)
+                gi = self._gene_index[gene]
+                g_off = gi * n_g_ch
+                X[row_i, g_off + 0] += 1.0
+                if not gene_has_sub[gi]:
+                    X[row_i, g_off + 1] = metrics["sub_score"]
+                    gene_has_sub[gi] = True
+                else:
+                    X[row_i, g_off + 1] = min(X[row_i, g_off + 1], metrics["sub_score"])
+                X[row_i, g_off + 2] = max(X[row_i, g_off + 2], metrics["grantham"])
+                X[row_i, g_off + 3] = max(X[row_i, g_off + 3], metrics["abs_hydro_delta"])
+                X[row_i, g_off + 4] = max(X[row_i, g_off + 4], metrics["abs_vol_delta"])
+                X[row_i, g_off + 5] = max(X[row_i, g_off + 5], metrics["abs_charge_delta"])
+                X[row_i, g_off + 6] += metrics["helix_breaker_change"]
+                X[row_i, g_off + 7] += metrics["aromatic_change"]
+
+                if pos is not None and gene in self._regions_by_gene:
+                    min_dist = self.default_far_distance
+                    in_any = False
+                    for r_idx, r_start, r_end in self._regions_by_gene[gene]:
+                        if r_start <= pos <= r_end:
+                            dist = 0.0
+                            in_any = True
+                            r_off = reg_base + r_idx * n_r_ch
+                            X[row_i, r_off + 0] += 1.0
+                            if not reg_has_sub[r_idx]:
+                                X[row_i, r_off + 1] = metrics["sub_score"]
+                                reg_has_sub[r_idx] = True
+                            else:
+                                X[row_i, r_off + 1] = min(X[row_i, r_off + 1], metrics["sub_score"])
+                            X[row_i, r_off + 2] = max(X[row_i, r_off + 2], metrics["grantham"])
+                            X[row_i, r_off + 3] = max(X[row_i, r_off + 3], metrics["abs_charge_delta"])
+                            X[row_i, r_off + 4] += metrics["helix_breaker_change"]
+                        else:
+                            dist = float(min(abs(pos - r_start), abs(pos - r_end)))
+                        if dist < min_dist:
+                            min_dist = dist
+                    X[row_i, g_off + 8] = min(X[row_i, g_off + 8], min_dist)
+                    if in_any:
+                        X[row_i, g_off + 9] += 1.0
+        return X
+
+    def fit(self, train_isolates: Sequence[Sequence[dict[str, Any]]]) -> "BiophysicalVariantEncoder":
+        _need(len(train_isolates) > 0, "BiophysicalVariantEncoder.fit requires at least one training isolate")
+        seen: set[tuple[str, str]] = set()
+        for row_i, iso in enumerate(train_isolates):
+            _need(isinstance(iso, (list, tuple)), f"isolate {row_i} variant list must be a list")
+            for entry in iso:
+                gene, change, _pos, _r, _a = self._extract_substitution(entry)
+                if gene in self._gene_set:
+                    seen.add((gene, change))
+        self.seen_variants_ = frozenset(seen)
+        raw = self._raw_matrix(train_isolates, self.seen_variants_)
+        if self.standardize:
+            self.mean_, self.scale_ = _fit_standardizer(raw)
+        else:
+            self.mean_ = np.zeros(raw.shape[1], dtype=np.float64)
+            self.scale_ = np.ones(raw.shape[1], dtype=np.float64)
+        self.fitted_ = True
+        return self
+
+    def transform(self, isolates: Sequence[Sequence[dict[str, Any]]]) -> np.ndarray:
+        _need(
+            self.fitted_ and self.mean_ is not None and self.scale_ is not None,
+            "BiophysicalVariantEncoder must be fitted before transform",
+        )
+        raw = self._raw_matrix(isolates, self.seen_variants_)
+        if not self.standardize:
+            return raw
+        return _apply_standardizer(raw, self.mean_, self.scale_)
+
+    def fit_transform(self, train_isolates: Sequence[Sequence[dict[str, Any]]]) -> np.ndarray:
+        return self.fit(train_isolates).transform(train_isolates)
+
+    def state_fingerprint(self) -> str:
+        _need(
+            self.fitted_ and self.mean_ is not None and self.scale_ is not None,
+            "BiophysicalVariantEncoder must be fitted before fingerprinting",
+        )
+        h = hashlib.sha256()
+        h.update(_canonical_json_bytes({
+            "format": "biophysical-variant-encoder-v2",
+            "target_genes": list(self.target_genes),
+            "regions": [
+                {"gene": g, "region": rname, "start": start, "end": end}
+                for g, rname, start, end in self.regions
+            ],
+            "feature_names": list(self.feature_names_),
+            "standardize": self.standardize,
+            "default_far_distance": self.default_far_distance,
+            "seen_variants": sorted(list(pair) for pair in self.seen_variants_),
+        }))
+        h.update(np.ascontiguousarray(self.mean_, dtype="<f8").tobytes())
+        h.update(np.ascontiguousarray(self.scale_, dtype="<f8").tobytes())
+        return h.hexdigest()

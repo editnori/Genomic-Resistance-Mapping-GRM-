@@ -7,12 +7,17 @@
 
 pub mod bundle_report;
 pub mod burden_neighborhood;
+pub mod combiner;
 pub mod delta_mic_sister;
+pub mod elastic_net;
 pub mod eval;
+pub mod exp_engine;
 pub mod foldfile;
 pub mod gbt;
 pub mod inner_pick;
 pub mod lasso;
+pub mod late_fusion;
+pub mod mic_aft_hetero;
 pub mod mic_aft_linear;
 pub mod micplan;
 pub mod null_refit;

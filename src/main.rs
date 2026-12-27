@@ -264,11 +264,12 @@ enum Command {
         /// interval-censored feature screening), `aft` (interval-censored
         /// Logistic-AFT GBT with validation-tuned scale), `aft-amr` (AFT GBT on
         /// AMRFinderPlus program calls), `linear-aft-amr` (additive L2
-        /// Logistic-AFT linear model on AMRFinderPlus calls), and
-        /// `amr-plus-k31-resid` (frozen Stage-1 `aft-amr` plus Stage-2 K31
-        /// residual AFT GBT), on the lineage split at --seed, or with
-        /// --fold-file on the file's folds. Writes one result per dataset, to
-        /// --exp-mic-out or with --fold-file to --fold-out, and fits no
+        /// Logistic-AFT linear model on AMRFinderPlus calls), `hetero-aft-amr`
+        /// (experimental heteroscedastic L2 Logistic-AFT on AMRFinderPlus
+        /// calls), and `amr-plus-k31-resid` (frozen Stage-1 `aft-amr` plus
+        /// Stage-2 K31 residual AFT GBT), on the lineage split at --seed, or
+        /// with --fold-file on the file's folds. Writes one result per dataset,
+        /// to --exp-mic-out or with --fold-file to --fold-out, and fits no
         /// classifier and no final model; no report is read or written. --force
         /// replaces a result. Refused beside --learner-seed, the --exp-tie-*
         /// options and --exp-null-refit.
@@ -295,11 +296,13 @@ enum Command {
         /// `bioproject_accession` / `study` / `group`) or two-column TSV
         /// (`genome_id\tgroup`), used to keep copy-connected study groups whole
         /// in the inner holdout of `grouped-holdout`, `censored-screen`, `aft`,
-        /// `aft-amr`, `linear-aft-amr`, and `amr-plus-k31-resid`.
+        /// `aft-amr`, `linear-aft-amr`, `hetero-aft-amr`, and
+        /// `amr-plus-k31-resid`.
         #[arg(long, requires_all = ["exp_mic", "fold_file"])]
         exp_mic_groups: Option<PathBuf>,
         /// Per-genome AMRFinderPlus tables (`<genome_id>.tsv`) for `--exp-mic`
-        /// arms `aft-amr`, `linear-aft-amr`, and `amr-plus-k31-resid`.
+        /// arms `aft-amr`, `linear-aft-amr`, `hetero-aft-amr`, and
+        /// `amr-plus-k31-resid`.
         #[arg(long, requires = "exp_mic")]
         exp_mic_program_tables: Option<PathBuf>,
         /// Which column of `--exp-mic-program-tables` defines a binary feature
@@ -659,6 +662,63 @@ enum Command {
             value_parser = parse_unit_alpha
         )]
         exp_burden_alpha: f64,
+        /// Off by default: evaluate native Rust ElasticNet and fold-safe
+        /// Simplex/StackedLogistic combiners alongside each split via
+        /// `exp_engine::evaluate_split` (no optional program matrix on CLI;
+        /// `evaluate_split_with_program` is library API), publishing
+        /// aggregate-only zero-ID `grm-exp-engine-v1` split sidecars
+        /// (`<dataset>.<scheme>-s<seed>.<identity_tag>.gen-<gen_id>.engine.json`),
+        /// a companion- and sidecar-root-bound generation manifest
+        /// (`grm-exp-publication-manifest-v3`, upgraded from earlier
+        /// experimental formats; `<key32>.exp-manifest.json`, discoverable via
+        /// `exp_engine::manifest_path` and
+        /// `exp_engine::read_committed_generation`), and transient
+        /// recovery/retirement journals (`.gen-journal.*`, `.gen-jtmp.*`,
+        /// `.gen-retire.*`, `.gen-rtmp.*`, excluding companion file payload
+        /// bytes—recording only SHA-256 digests and byte lengths for companion
+        /// content alongside structural recovery metadata and verbatim
+        /// caller-supplied companion filenames) in `<dir>`. `<dir>` and
+        /// companion/dataset/scheme/auxiliary filenames are preflight-checked
+        /// before creating output or sidecar directories or locks (rejecting
+        /// unresolved `..` through missing or non-directory components and
+        /// ensuring `<dir>` is distinct from and does not contain any companion
+        /// output parent directory or sit at/under a companion leaf or reserved
+        /// `.grm-exp.*` path); cached-report reads use non-blocking
+        /// `O_NOFOLLOW` regular-file checks, stale-report replacements
+        /// revalidate unchanged observed identity under the exclusive companion
+        /// lock, and skipped-dataset retirement serializes companion and
+        /// committed-generation removal under that lock (persisting
+        /// `RetireJournal` + `ActiveTx` with `retire_plan_sha256` before the
+        /// first unlink when a committed manifest exists, or unlinking an
+        /// ordinary report directly under lock + parent sync otherwise). Companion snapshots (root-scoped with
+        /// `.r<root16>`), staging temps, pre-existing backups, the
+        /// active-transaction marker, and the cooperative per-companion publish
+        /// lock stay in the companion output's own directory under the reserved
+        /// `.grm-exp.` namespace with a fixed-length 128-bit hashed owner
+        /// prefix (`.grm-exp.<sha256_32(comp_name)>`). Switching between
+        /// experimental manifest/lock format versions—or across builds even
+        /// within v3 when pending pre-digest retirement or replacement
+        /// transactions lack `retire_plan_sha256`/`superseded_plan_sha256`—
+        /// requires quiescence and resolution of any pending transactions
+        /// first. Refused beside incompatible or early-returning trial modes;
+        /// cached current reports require `--force`.
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "exp_mic",
+                "exp_cohort",
+                "exp_inputs",
+                "exp_screen",
+                "exp_floor",
+                "exp_settings",
+                "exp_tie_out",
+                "exp_null_refit",
+                "exp_selective",
+                "exp_burden",
+                "exp_bundle_report",
+            ]
+        )]
+        exp_engine: Option<PathBuf>,
         /// Off by default (docs/prediction-contract.md, Saved models): write
         /// each dataset's final forest, boosted model and lasso whole, with a
         /// k-mer for every feature they use, to <dir>/<dataset>.models.json,
@@ -1473,6 +1533,7 @@ fn run(cli: Cli) -> Result<()> {
             exp_bundle_band,
             exp_bundle_tie_check,
             catalog_v2,
+            exp_engine,
             ..
         } => {
             if catalog_v2 {
@@ -1541,6 +1602,23 @@ fn run(cli: Cli) -> Result<()> {
                     )
                 })
                 .transpose()?;
+            if let Some(dir) = &exp_engine {
+                grm::learn::exp_engine::validate_cli_compat(
+                    grm::learn::exp_engine::CliCompatFlags {
+                        exp_mic: false,
+                        exp_cohort: false,
+                        exp_inputs: exp_inputs.is_some(),
+                        exp_screen: exp_screen.is_some(),
+                        exp_floor: exp_floor.is_some(),
+                        exp_settings: exp_settings.is_some(),
+                        exp_tie_out: false,
+                        exp_null_refit: false,
+                        exp_selective: exp_selective.is_some(),
+                    },
+                )?;
+                preflight_exp_engine_learn_dirs(dir, std::slice::from_ref(&fold_out))?;
+                grm::learn::exp_engine::enable(dir)?;
+            }
             learn_fold_file(
                 &layout,
                 &species,
@@ -1580,6 +1658,7 @@ fn run(cli: Cli) -> Result<()> {
             exp_burden,
             exp_burden_units,
             exp_burden_alpha,
+            exp_engine,
             save_models,
             exp_bundle_report,
             exp_bundle_band,
@@ -1665,6 +1744,31 @@ fn run(cli: Cli) -> Result<()> {
                     )
                 })
                 .transpose()?;
+            if let Some(dir) = &exp_engine {
+                grm::learn::exp_engine::validate_cli_compat(
+                    grm::learn::exp_engine::CliCompatFlags {
+                        exp_mic: false,
+                        exp_cohort: false,
+                        exp_inputs: exp_inputs.is_some(),
+                        exp_screen: exp_screen.is_some(),
+                        exp_floor: exp_floor.is_some(),
+                        exp_settings: false,
+                        exp_tie_out: exp_tie_out.is_some(),
+                        exp_null_refit: exp_null_refit.is_some(),
+                        exp_selective: exp_selective.is_some(),
+                    },
+                )?;
+                let output_dirs: Vec<PathBuf> = species
+                    .iter()
+                    .map(|s| {
+                        exp_tie_out
+                            .clone()
+                            .unwrap_or_else(|| grm::analysis::reports_dir(&layout, s, &cfg))
+                    })
+                    .collect();
+                preflight_exp_engine_learn_dirs(dir, &output_dirs)?;
+                grm::learn::exp_engine::enable(dir)?;
+            }
             species
                 .iter()
                 .try_for_each(|s| learn_in(&layout, s, &only, force, &cfg, exp_tie_out.as_deref()))
@@ -2581,6 +2685,16 @@ fn learn_disk_sparse(
     Ok(())
 }
 
+fn preflight_exp_engine_learn_dirs(
+    sidecar_dir: &std::path::Path,
+    output_dirs: &[PathBuf],
+) -> Result<()> {
+    for out_dir in output_dirs {
+        grm::learn::exp_engine::preflight_sidecar_vs_output_dir(sidecar_dir, out_dir)?;
+    }
+    Ok(())
+}
+
 /// `learn`, with the reports in `out` when `grm learn --exp-tie-out` names
 /// it. That run ends with a line of its own, which does not begin with the
 /// release line `scripts/metric-audit/audit.py` reads.
@@ -3405,6 +3519,7 @@ enum MicArmArg {
     Aft,
     AftAmr,
     LinearAftAmr,
+    HeteroAftAmr,
     AmrPlusK31Resid,
     Tobit,
     TobitAmr,
@@ -3451,6 +3566,7 @@ impl From<MicArmArg> for grm::learn::micplan::Arm {
             MicArmArg::Aft => Self::Aft,
             MicArmArg::AftAmr => Self::AftAmr,
             MicArmArg::LinearAftAmr => Self::LinearAftAmr,
+            MicArmArg::HeteroAftAmr => Self::HeteroAftAmr,
             MicArmArg::AmrPlusK31Resid => Self::AmrPlusK31Resid,
             MicArmArg::Tobit => Self::Tobit,
             MicArmArg::TobitAmr => Self::TobitAmr,
@@ -4721,6 +4837,119 @@ mod tests {
             args.extend_from_slice(other);
             assert_eq!(kind(&args), Some(ArgumentConflict), "{other:?}");
         }
+    }
+
+    /// `--exp-engine` is off unless given, works on both drawn and
+    /// `--fold-file` runs, and is refused beside incompatible or
+    /// early-returning experiment flags.
+    #[test]
+    fn learn_takes_the_exp_engine_flag_only_when_asked() {
+        use clap::error::ErrorKind::ArgumentConflict;
+        let parse = |args: &[&str]| Cli::try_parse_from(args.iter().copied());
+        let Command::Learn { exp_engine, .. } =
+            parse(&["grm", "learn", "--species", "s"]).unwrap().command
+        else {
+            panic!("parsed another command");
+        };
+        assert_eq!(exp_engine, None);
+
+        let Command::Learn { exp_engine, .. } =
+            parse(&["grm", "learn", "--species", "s", "--exp-engine", "eng-out"])
+                .unwrap()
+                .command
+        else {
+            panic!("parsed another command");
+        };
+        assert_eq!(exp_engine, Some(PathBuf::from("eng-out")));
+
+        assert!(
+            parse(&[
+                "grm",
+                "learn",
+                "--species",
+                "s",
+                "--fold-file",
+                "f.json",
+                "--fold-out",
+                "o",
+                "--exp-engine",
+                "eng-out",
+            ])
+            .is_ok()
+        );
+
+        let kind = |args: &[&str]| parse(args).err().map(|e| e.kind());
+        for other in [
+            &["--exp-mic", "released"][..],
+            &["--exp-cohort", "c", "--exp-cohort-out", "co"][..],
+            &[
+                "--exp-inputs",
+                "program",
+                "--exp-program-tables",
+                "pt",
+                "--exp-pick",
+                "p",
+                "--force",
+            ][..],
+            &["--exp-screen", "cmh", "--exp-pick", "p", "--force"][..],
+            &["--exp-floor", "3", "--exp-pick", "p", "--force"][..],
+            &[
+                "--fold-file",
+                "f.json",
+                "--fold-out",
+                "o",
+                "--exp-settings",
+                "s.json",
+                "--force",
+            ][..],
+            &["--exp-tie-out", "x"][..],
+            &["--exp-null-refit", "n"][..],
+            &["--exp-selective", "sel"][..],
+        ] {
+            let mut args = vec!["grm", "learn", "--species", "s", "--exp-engine", "eng"];
+            args.extend_from_slice(other);
+            assert_eq!(kind(&args), Some(ArgumentConflict), "{other:?}");
+        }
+
+        // CLI preflight rejects overlap/containment with a missing normal
+        // reports directory BEFORE creating either directory.
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_root = std::env::temp_dir().join(format!("grm_cli_exp_preflight_{pid}_{nanos}"));
+        std::fs::create_dir_all(&tmp_root).unwrap();
+        let layout = Layout::new(&tmp_root);
+        let cfg = grm::learn::eval::EvalConfig::default();
+        let reports_out = grm::analysis::reports_dir(&layout, "synthia", &cfg);
+        assert!(
+            preflight_exp_engine_learn_dirs(&reports_out, std::slice::from_ref(&reports_out))
+                .is_err()
+        );
+        assert!(
+            !reports_out.exists(),
+            "CLI overlap preflight must not create the missing reports directory"
+        );
+        let species_parent = layout.species_dir("synthia");
+        assert!(
+            preflight_exp_engine_learn_dirs(&species_parent, std::slice::from_ref(&reports_out))
+                .is_err()
+        );
+        assert!(
+            !species_parent.exists() && !reports_out.exists(),
+            "CLI containment preflight must not create either directory"
+        );
+        let separate_sidecar = tmp_root.join("separate_engine_out");
+        assert!(
+            preflight_exp_engine_learn_dirs(&separate_sidecar, std::slice::from_ref(&reports_out))
+                .is_ok()
+        );
+        assert!(
+            !separate_sidecar.exists() && !reports_out.exists(),
+            "CLI preflight itself must remain non-creating"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 
     /// `--exp-inputs` is off unless given, needs `--exp-pick`,

@@ -639,7 +639,7 @@ pub fn analyze_dataset(
     probe_cache: &mut ProbeCache,
     fingerprint: String,
 ) -> Result<Option<DatasetReport>> {
-    analyze_dataset_as(
+    match analyze_dataset_as(
         layout,
         client,
         input,
@@ -649,11 +649,20 @@ pub fn analyze_dataset(
         probe_cache,
         fingerprint,
         Writes::Stock,
-    )
+    )? {
+        Some((report, staged)) => {
+            if let Some(batch) = staged {
+                batch.commit_standalone()?;
+            }
+            Ok(Some(report))
+        }
+        None => Ok(None),
+    }
 }
 
 /// `analyze_dataset`, caching fetched annotations as `writes` says (see
-/// `annotate::annotate_as`).
+/// `annotate::annotate_as`), and returning any staged `--exp-engine` sidecar
+/// batch so the caller can commit it transactionally with the report write.
 #[allow(clippy::too_many_arguments)]
 fn analyze_dataset_as(
     layout: &Layout,
@@ -665,7 +674,7 @@ fn analyze_dataset_as(
     probe_cache: &mut ProbeCache,
     fingerprint: String,
     writes: Writes,
-) -> Result<Option<DatasetReport>> {
+) -> Result<Option<(DatasetReport, Option<crate::learn::exp_engine::StagedBatch>)>> {
     let started = Instant::now();
     let Some(EvalInputs {
         cohort:
@@ -1069,7 +1078,19 @@ fn analyze_dataset_as(
             }
         }
     }
-    Ok(Some(report))
+    let staged_engine = crate::learn::exp_engine::stage_drawn(
+        &spec.id,
+        &spec.species_slug,
+        &spec.antibiotic,
+        &report.input_fingerprint,
+        &ds.x,
+        &ds.y,
+        &groups,
+        min_support,
+        cfg,
+        &report.splits,
+    )?;
+    Ok(Some((report, staged_engine)))
 }
 
 /// Writes the dataset's final forest, boosted model and lasso, as `out`
@@ -1343,6 +1364,7 @@ pub fn evaluate_fold_file_with_studies(
     study_file: Option<&std::path::Path>,
 ) -> Result<std::path::PathBuf> {
     let started = Instant::now();
+    crate::learn::exp_engine::preflight_output_dir(out)?;
     // The file's own faults are reported before the species' inputs load.
     let loaded = crate::learn::foldfile::load(fold_file)?;
     let external_groups = study_file.map(load_study_groups).transpose()?;
@@ -1360,6 +1382,13 @@ pub fn evaluate_fold_file_with_studies(
             )
         })?;
     let path = fold_result_path(out, &spec.id, &file.scheme);
+    crate::learn::exp_engine::preflight_assigned_companion_path(
+        &spec.id,
+        &file.scheme,
+        cfg.seed,
+        &path,
+    )?;
+    crate::learn::exp_engine::recover_incomplete_for_companion(&spec.id, &path)?;
     anyhow::ensure!(
         force || !path.exists(),
         "{} exists; pass --force to replace it",
@@ -1611,8 +1640,28 @@ pub fn evaluate_fold_file_with_studies(
             )?;
         }
     }
-    std::fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
-    write_atomic(&path, &result_bytes)?;
+    let staged_engine = crate::learn::exp_engine::stage_assigned(
+        &spec.id,
+        slug,
+        &spec.antibiotic,
+        &file.scheme,
+        &result.input_fingerprint,
+        &loaded.sha256,
+        &e.ds.x,
+        &e.ds.y,
+        &e.groups,
+        file.folds(),
+        &result.split.test_fold,
+        &result.split.learners,
+        result.min_support,
+        cfg,
+    )?;
+    if let Some(batch) = staged_engine {
+        batch.publish_with_companion(&path, &result_bytes, force, false)?;
+    } else {
+        std::fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
+        write_atomic(&path, &result_bytes)?;
+    }
     Ok(path)
 }
 
@@ -1630,7 +1679,7 @@ pub enum MicPlan {
 }
 
 /// Program-table options for AMRFinderPlus-backed `--exp-mic` arms
-/// (`aft-amr`, `linear-aft-amr`, `amr-plus-k31-resid`, `tobit-amr`, and optional `tobit-re`).
+/// (`aft-amr`, `linear-aft-amr`, `hetero-aft-amr`, `amr-plus-k31-resid`, `tobit-amr`, and optional `tobit-re`).
 #[derive(Clone, Debug)]
 pub struct MicProgramConfig {
     pub tables: std::path::PathBuf,
@@ -1709,6 +1758,8 @@ pub struct MicPlanResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linear_aft_amr_unavailable: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hetero_aft_amr_unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amr_plus_k31_resid_unavailable: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tobit_unavailable: Option<String>,
@@ -1737,12 +1788,12 @@ pub fn validate_mic_program_config(
     let accepts_program = arms.iter().any(|a| a.accepts_program_tables());
     if needs_program && program.is_none() {
         anyhow::bail!(
-            "--exp-mic arms aft-amr, linear-aft-amr, amr-plus-k31-resid, and tobit-amr require --exp-mic-program-tables DIR"
+            "--exp-mic arms aft-amr, linear-aft-amr, hetero-aft-amr, amr-plus-k31-resid, and tobit-amr require --exp-mic-program-tables DIR"
         );
     }
     if !accepts_program && program.is_some() {
         anyhow::bail!(
-            "--exp-mic-program-tables requires at least one AMR arm (aft-amr, linear-aft-amr, amr-plus-k31-resid, tobit-amr, or tobit-re)"
+            "--exp-mic-program-tables requires at least one AMR arm (aft-amr, linear-aft-amr, hetero-aft-amr, amr-plus-k31-resid, tobit-amr, or tobit-re)"
         );
     }
     if let Some(cfg) = program {
@@ -2329,6 +2380,7 @@ fn mic_plan_result(
         aft_unavailable: fit.aft_unavailable,
         aft_amr_unavailable: fit.aft_amr_unavailable,
         linear_aft_amr_unavailable: fit.linear_aft_amr_unavailable,
+        hetero_aft_amr_unavailable: fit.hetero_aft_amr_unavailable,
         amr_plus_k31_resid_unavailable: fit.amr_plus_k31_resid_unavailable,
         tobit_unavailable: fit.tobit_unavailable,
         tobit_amr_unavailable: fit.tobit_amr_unavailable,
@@ -2360,7 +2412,7 @@ pub fn mic_plan_species(
 }
 
 /// `mic_plan_species` with optional AMRFinderPlus program-table options for
-/// `aft-amr`, `linear-aft-amr`, `amr-plus-k31-resid`, `tobit-amr`, and `tobit-re`.
+/// `aft-amr`, `linear-aft-amr`, `hetero-aft-amr`, `amr-plus-k31-resid`, `tobit-amr`, and `tobit-re`.
 #[allow(clippy::too_many_arguments)]
 pub fn mic_plan_species_with_options(
     layout: &Layout,
@@ -2637,8 +2689,8 @@ pub fn mic_plan_fold_file_with_groups(
 }
 
 /// `mic_plan_fold_file_with_groups` with optional AMRFinderPlus program-table
-/// options for `aft-amr`, `linear-aft-amr`, `amr-plus-k31-resid`, `tobit-amr`,
-/// and `tobit-re`.
+/// options for `aft-amr`, `linear-aft-amr`, `hetero-aft-amr`,
+/// `amr-plus-k31-resid`, `tobit-amr`, and `tobit-re`.
 #[allow(clippy::too_many_arguments)]
 pub fn mic_plan_fold_file_with_options(
     layout: &Layout,
@@ -3581,26 +3633,61 @@ fn analyze_species_as(
     dir: &std::path::Path,
     writes: Writes,
 ) -> Result<Vec<String>> {
+    crate::learn::exp_engine::preflight_output_dir(dir)?;
     let (input, catalog) = load_inputs(layout, slug)?;
     let digest = matrix_digest(&input.matrix);
     let client = Client::new();
-    match writes {
-        Writes::Stock => std::fs::create_dir_all(dir)?,
-        Writes::Confined => crate::confine::Lane::new(&layout.root)?.create_dir_all(dir, false)?,
-    }
     let mut specs: Vec<&DatasetSpec> = input
         .datasets
         .iter()
         .filter(|d| only.is_empty() || only.iter().any(|o| *o == d.antibiotic || *o == d.id))
         .collect();
     specs.sort_by_key(|d| std::cmp::Reverse(d.n_resistant.min(d.n_susceptible)));
+    for spec in &specs {
+        let path = dir.join(format!("{}.json", spec.id));
+        crate::learn::exp_engine::preflight_assigned_companion_path(
+            &spec.id, "lineage", cfg.seed, &path,
+        )?;
+    }
+    match writes {
+        Writes::Stock => std::fs::create_dir_all(dir)?,
+        Writes::Confined => crate::confine::Lane::new(&layout.root)?.create_dir_all(dir, false)?,
+    }
     let mut written = Vec::new();
     let mut probe_cache = HashMap::new();
     for spec in specs {
         let path = dir.join(format!("{}.json", spec.id));
+        crate::learn::exp_engine::recover_incomplete_for_companion(&spec.id, &path)?;
         let fingerprint = input_fingerprint(&input, spec, catalog.as_ref(), cfg, digest);
-        if path.exists() && !force {
-            let existing: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        let mut engine_replace_policy = if force {
+            crate::learn::exp_engine::CompanionReplacePolicy::Force
+        } else {
+            crate::learn::exp_engine::CompanionReplacePolicy::NoClobber
+        };
+        let observed_existing = if !force {
+            if crate::learn::exp_engine::enabled() {
+                match std::fs::symlink_metadata(&path) {
+                    Ok(_) => Some(crate::learn::exp_engine::read_existing_companion_safe(
+                        &path,
+                    )?),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(e.into()),
+                }
+            } else if path.exists() {
+                Some(crate::learn::exp_engine::ObservedCompanion {
+                    bytes: std::fs::read(&path)?,
+                    dev: 0,
+                    ino: 0,
+                    sha256: String::new(),
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(observed) = observed_existing {
+            let existing: serde_json::Value = serde_json::from_slice(&observed.bytes)?;
             match stale_reason(&existing, &fingerprint) {
                 None if crate::learn::selective::enabled()
                     || crate::learn::burden_neighborhood::exp_enabled()
@@ -3769,8 +3856,35 @@ fn analyze_species_as(
                     }
                     continue;
                 }
-                None => continue,
-                Some(reason) => eprintln!("    {}: {reason}; recomputing report", spec.id),
+                None => {
+                    match crate::learn::exp_engine::decide_cached_report(
+                        &spec.id,
+                        None,
+                        force,
+                        crate::learn::exp_engine::enabled(),
+                    )? {
+                        crate::learn::exp_engine::CacheAction::SkipCurrent => continue,
+                        crate::learn::exp_engine::CacheAction::Recompute => {}
+                    }
+                }
+                Some(reason) => {
+                    let _ = crate::learn::exp_engine::decide_cached_report(
+                        &spec.id,
+                        Some(reason),
+                        force,
+                        crate::learn::exp_engine::enabled(),
+                    )?;
+                    if crate::learn::exp_engine::enabled() {
+                        engine_replace_policy =
+                            crate::learn::exp_engine::CompanionReplacePolicy::ReplaceStaleIfUnchanged {
+                                expected_dev: observed.dev,
+                                expected_ino: observed.ino,
+                                expected_bytes: observed.bytes.len() as u64,
+                                expected_sha256: observed.sha256,
+                            };
+                    }
+                    eprintln!("    {}: {reason}; recomputing report", spec.id);
+                }
             }
         }
         match analyze_dataset_as(
@@ -3784,11 +3898,20 @@ fn analyze_species_as(
             fingerprint,
             writes,
         )? {
-            Some(report) => {
+            Some((report, staged_engine)) => {
                 let bytes = serde_json::to_vec(&report)?;
-                match writes {
-                    Writes::Stock => write_atomic(&path, &bytes)?,
-                    Writes::Confined => crate::confine::write_atomic(&path, &bytes, false)?,
+                if let Some(batch) = staged_engine {
+                    batch.publish_with_companion_policy(
+                        &path,
+                        &bytes,
+                        engine_replace_policy,
+                        matches!(writes, Writes::Confined),
+                    )?;
+                } else {
+                    match writes {
+                        Writes::Stock => write_atomic(&path, &bytes)?,
+                        Writes::Confined => crate::confine::write_atomic(&path, &bytes, false)?,
+                    }
                 }
                 eprintln!(
                     "{}",
@@ -3809,7 +3932,22 @@ fn analyze_species_as(
                 );
                 // `grm report` publishes any saved report for a curated
                 // dataset, so one left from an earlier cohort has to go.
-                if remove_if_present(&path).with_context(|| format!("remove {}", path.display()))? {
+                // Under `--exp-engine`, serialize retirement of the companion
+                // report and its committed manifest/snapshot/splits under the
+                // shared per-companion lock instead of doing an unlocked unlink.
+                let removed_earlier = if crate::learn::exp_engine::enabled() {
+                    crate::learn::exp_engine::remove_companion_publication(
+                        &spec.id,
+                        &path,
+                        engine_replace_policy,
+                        matches!(writes, Writes::Confined),
+                    )
+                    .with_context(|| format!("remove {}", path.display()))?
+                } else {
+                    remove_if_present(&path)
+                        .with_context(|| format!("remove {}", path.display()))?
+                };
+                if removed_earlier {
                     eprintln!("    {}: removed its earlier report", spec.id);
                 }
                 // So do its saved models, with --save-models.
