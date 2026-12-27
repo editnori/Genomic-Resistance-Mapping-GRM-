@@ -50,6 +50,11 @@ test = true
 name = "v16-bench"
 path = "scripts/v16-bench/main.rs"
 
+# Standalone multi-cohort real-data benchmark for the new prediction-engine modules.
+[[example]]
+name = "engine-bench"
+path = "scripts/engine-bench/main.rs"
+
 [profile.release]
 opt-level = 3
 lto = "thin"

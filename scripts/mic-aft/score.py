@@ -7,10 +7,13 @@ dataset, species_slug, antibiotic, split (lineage or study), plan (lineage-s42,
 study-whole, ...), seed, arms (comma list of fittable arms) and file (the
 result's path under <results dir>).
 
-Supports all nine arms:
+Supports all nine protocol arms plus the optional experimental arm:
   - legacy: released, ordered, median
   - stage 1: grouped-holdout, censored-screen, aft
   - stage 2: aft-amr, linear-aft-amr, amr-plus-k31-resid
+  - optional experimental: hetero-aft-amr (folds.tsv aliases mean_test_sigma
+    into `sigma` and lambda_mu into `lambda`, omitting lambda_sigma to keep the
+    legacy folds.tsv header unchanged)
 
 Every result is checked before any score is written (fail-closed):
   - exists: the file exists;
@@ -38,10 +41,13 @@ Every result is checked before any score is written (fail-closed):
     with aft-amr before rounding on every tested row of folds with
     residual_trees == 0;
   - nll_check: for every available probabilistic arm (aft, aft-amr,
-    linear-aft-amr, amr-plus-k31-resid), independently recomputed Logistic-AFT
-    interval NLL matches each scored fold's test_nll within 1e-9;
+    linear-aft-amr, hetero-aft-amr, amr-plus-k31-resid), independently
+    recomputed Logistic-AFT interval NLL matches each scored fold's test_nll
+    within 1e-9, and for hetero-aft-amr the recomputed fold mean of per-row
+    hetero_aft_amr_sigma matches mean_test_sigma within 1e-9;
   - program_check: whenever any AMR arm (aft-amr, linear-aft-amr,
-    amr-plus-k31-resid) is listed in arms, program_inputs is present with
+    hetero-aft-amr, amr-plus-k31-resid) is listed in arms, program_inputs is
+    present with
     tables_read == samples, 64-char lowercase hex tables_sha256, and valid
     column and rows values.
 
@@ -91,10 +97,13 @@ ARM_SPECS = (
     ArmSpec("aft", "aft", "aft", True, True, False),
     ArmSpec("aft-amr", "aft_amr", "aft_amr", True, True, True),
     ArmSpec("linear-aft-amr", "linear_aft_amr", "linear_aft_amr", True, True, True),
+    ArmSpec("hetero-aft-amr", "hetero_aft_amr", "hetero_aft_amr", True, True, True),
     ArmSpec("amr-plus-k31-resid", "amr_plus_k31_resid", "amr_plus_k31_resid", True, True, True),
 )
 
-ARMS = [spec.cli_name for spec in ARM_SPECS]
+EXPERIMENTAL_ARMS = frozenset({"hetero-aft-amr"})
+ARMS = [spec.cli_name for spec in ARM_SPECS if spec.cli_name not in EXPERIMENTAL_ARMS]
+ALL_ARMS = [spec.cli_name for spec in ARM_SPECS]
 ARM_BY_NAME = {spec.cli_name: spec for spec in ARM_SPECS}
 FITTABLE_ARMS = frozenset(spec.cli_name for spec in ARM_SPECS if spec.cli_name != "median")
 PROBABILISTIC_ARMS = frozenset(spec.cli_name for spec in ARM_SPECS if spec.probabilistic)
@@ -189,6 +198,7 @@ OPTIONAL_UNAVAILABLE_KEYS = (
     "aft_unavailable",
     "aft_amr_unavailable",
     "linear_aft_amr_unavailable",
+    "hetero_aft_amr_unavailable",
     "amr_plus_k31_resid_unavailable",
 )
 # Exact key allowlists matching MicPlanResult, MicPlan, FoldFit, Breakpoint,
@@ -236,6 +246,7 @@ TESTED_REQUIRED_KEYS = ("fold", "log2", "censor", "resistant", "released", "orde
 TESTED_ALLOWED_KEYS = frozenset((
     *TESTED_REQUIRED_KEYS,
     *(spec.json_key for spec in ARM_SPECS),
+    "hetero_aft_amr_sigma",
 ))
 
 # Exact per-arm fold dict key allowlists matching src/learn/micplan.rs in #224 and #226.
@@ -253,6 +264,16 @@ ARM_FOLD_ALLOWED_KEYS = {
         "base_arm", "base_trees", "residual_trees", "base_candidates", "k31_candidates",
         "sigma", "base_val_nll", "val_nll", "test_nll", "holdout", "base_screen",
     }),
+}
+
+EXPERIMENTAL_ARM_FOLD_ALLOWED_KEYS = {
+    "hetero-aft-amr": frozenset({
+        "candidates", "features_used", "lambda_mu", "lambda_sigma", "iterations",
+        "val_nll", "test_nll", "mean_test_sigma", "holdout",
+    }),
+}
+EXPERIMENTAL_ARM_FOLD_COPIED_KEYS = {
+    "hetero-aft-amr": frozenset({"mean_test_sigma", "lambda_mu", "holdout"}),
 }
 
 # Exact per-arm fold keys copied into folds.tsv (strict subset of ARM_FOLD_ALLOWED_KEYS).
@@ -878,6 +899,24 @@ def _valid_fold_metadata(fold: dict) -> bool:
         for nll_k in ("val_nll", "test_nll"):
             if nll_k in lin_fold and not (is_finite_number(lin_fold[nll_k]) and float(lin_fold[nll_k]) >= 0.0):
                 return False
+    het_fold = fold.get("hetero_aft_amr")
+    if het_fold is not None:
+        if fold.get("test_mic") == 0:
+            return False
+        if (
+            not isinstance(het_fold, dict)
+            or set(het_fold.keys()) != EXPERIMENTAL_ARM_FOLD_ALLOWED_KEYS["hetero-aft-amr"]
+            or not _valid_holdout(het_fold["holdout"])
+            or not is_nonneg_int(het_fold["candidates"])
+            or not is_nonneg_int(het_fold["features_used"])
+            or not is_nonneg_int(het_fold["iterations"])
+            or not (is_finite_number(het_fold["lambda_mu"]) and float(het_fold["lambda_mu"]) > 0.0)
+            or not (is_finite_number(het_fold["lambda_sigma"]) and float(het_fold["lambda_sigma"]) > 0.0)
+            or not (is_finite_number(het_fold["mean_test_sigma"]) and float(het_fold["mean_test_sigma"]) > 0.0)
+            or not (is_finite_number(het_fold["val_nll"]) and float(het_fold["val_nll"]) >= 0.0)
+            or not (is_finite_number(het_fold["test_nll"]) and float(het_fold["test_nll"]) >= 0.0)
+        ):
+            return False
     res_fold = fold.get("amr_plus_k31_resid")
     if res_fold is not None:
         if (
@@ -1044,13 +1083,17 @@ def valid_prediction(arm: str, value) -> bool:
 
 def predictions_whole(result):
     """Every available requested arm predicts every tested row with a valid
-    finite value, and every unavailable or unrequested arm predicts none."""
+    finite value, and every unavailable or unrequested arm predicts none.
+    For hetero-aft-amr, location (`hetero_aft_amr`), positive scale
+    (`hetero_aft_amr_sigma`), and fold diagnostics (`folds[*].hetero_aft_amr`)
+    are strictly inseparable."""
     raw_arms = result.get("arms")
     if not valid_arm_list(raw_arms):
         return False
     res_arms = set(raw_arms)
     rows = result.get("tested")
-    if not isinstance(rows, list):
+    folds = result.get("folds")
+    if not isinstance(rows, list) or not isinstance(folds, list):
         return False
     for spec in ARM_SPECS:
         in_run = spec.cli_name == "median" or spec.cli_name in res_arms
@@ -1058,9 +1101,30 @@ def predictions_whole(result):
         if not in_run or arm_unavailable(result, spec.cli_name):
             if any(v is not None for v in vals):
                 return False
+            if spec.cli_name == "hetero-aft-amr":
+                if any(r.get("hetero_aft_amr_sigma") is not None for r in rows):
+                    return False
+                if any(isinstance(fl, dict) and fl.get("hetero_aft_amr") is not None for fl in folds):
+                    return False
         else:
             if not all(spec.json_key in r and r[spec.json_key] is not None and valid_prediction(spec.cli_name, r[spec.json_key]) for r in rows):
                 return False
+            if spec.cli_name == "hetero-aft-amr":
+                if not all(
+                    "hetero_aft_amr_sigma" in r
+                    and is_finite_number(r["hetero_aft_amr_sigma"])
+                    and float(r["hetero_aft_amr_sigma"]) > 0.0
+                    for r in rows
+                ):
+                    return False
+                for fl in folds:
+                    if not isinstance(fl, dict):
+                        return False
+                    if fl.get("test_mic", 0) == 0:
+                        if fl.get("hetero_aft_amr") is not None:
+                            return False
+                    elif not isinstance(fl.get("hetero_aft_amr"), dict):
+                        return False
     return True
 
 
@@ -1154,15 +1218,28 @@ def nll_check(result):
             arm_fold = fold.get(spec.fold_key)
             if not isinstance(arm_fold, dict):
                 return "differs"
-            sigma = arm_fold.get("sigma")
             reported = arm_fold.get("test_nll")
             val_nll = arm_fold.get("val_nll")
             if not (
-                is_finite_number(sigma) and float(sigma) > 0.0
-                and is_finite_number(reported) and float(reported) >= 0.0
+                is_finite_number(reported) and float(reported) >= 0.0
                 and is_finite_number(val_nll) and float(val_nll) >= 0.0
             ):
                 return "differs"
+            if spec.cli_name == "hetero-aft-amr":
+                l_mu = arm_fold.get("lambda_mu")
+                l_sig = arm_fold.get("lambda_sigma")
+                m_sig = arm_fold.get("mean_test_sigma")
+                if not (
+                    is_finite_number(l_mu) and float(l_mu) > 0.0
+                    and is_finite_number(l_sig) and float(l_sig) > 0.0
+                    and is_finite_number(m_sig) and float(m_sig) > 0.0
+                ):
+                    return "differs"
+                sigma = None
+            else:
+                sigma = arm_fold.get("sigma")
+                if not (is_finite_number(sigma) and float(sigma) > 0.0):
+                    return "differs"
             if spec.cli_name == "linear-aft-amr":
                 lam = arm_fold.get("lambda")
                 if not (is_finite_number(lam) and float(lam) > 0.0):
@@ -1175,12 +1252,21 @@ def nll_check(result):
             if not mine:
                 return "differs"
             total = 0.0
+            sig_total = 0.0
             for r in mine:
                 pred = r.get(spec.json_key)
                 if not is_finite_number(pred) or not is_finite_number(r.get("log2")):
                     return "differs"
+                if spec.cli_name == "hetero-aft-amr":
+                    row_sig = r.get("hetero_aft_amr_sigma")
+                    if not (is_finite_number(row_sig) and float(row_sig) > 0.0):
+                        return "differs"
+                    eff_sigma = float(row_sig)
+                    sig_total += eff_sigma
+                else:
+                    eff_sigma = float(sigma)
                 try:
-                    val = aft_interval_nll(float(pred), float(r["log2"]), r["censor"], float(sigma))
+                    val = aft_interval_nll(float(pred), float(r["log2"]), r["censor"], eff_sigma)
                 except (ValueError, OverflowError):
                     return "differs"
                 if not math.isfinite(val):
@@ -1189,6 +1275,10 @@ def nll_check(result):
             mean_nll = total / len(mine)
             if not math.isfinite(mean_nll) or abs(mean_nll - float(reported)) > NLL_TOL:
                 return "differs"
+            if spec.cli_name == "hetero-aft-amr":
+                mean_sig = sig_total / len(mine)
+                if not math.isfinite(mean_sig) or abs(mean_sig - float(m_sig)) > NLL_TOL:
+                    return "differs"
     return "ok"
 
 
@@ -1309,7 +1399,10 @@ def score_arm(result, exp, arm):
     if spec.probabilistic:
         all_nlls, exact_nlls, atmost_nlls, above_nlls = [], [], [], []
         for r, val in zip(rows, raw):
-            sigma = float(folds[r["fold"]][spec.fold_key]["sigma"])
+            if arm == "hetero-aft-amr":
+                sigma = float(r["hetero_aft_amr_sigma"])
+            else:
+                sigma = float(folds[r["fold"]][spec.fold_key]["sigma"])
             nll = aft_interval_nll(float(val), float(r["log2"]), r["censor"], sigma)
             all_nlls.append(nll)
             if r["censor"] == "Exact":
@@ -1373,12 +1466,16 @@ def fold_rows_for_arm(result, exp, arm):
         if arm == "released":
             if arm_fold is not None:
                 rec["trees"] = arm_fold
-        elif arm in ARM_FOLD_COPIED_KEYS and isinstance(arm_fold, dict):
-            copied = ARM_FOLD_COPIED_KEYS[arm]
+        elif (arm in ARM_FOLD_COPIED_KEYS or arm in EXPERIMENTAL_ARM_FOLD_COPIED_KEYS) and isinstance(arm_fold, dict):
+            copied = ARM_FOLD_COPIED_KEYS[arm] if arm in ARM_FOLD_COPIED_KEYS else EXPERIMENTAL_ARM_FOLD_COPIED_KEYS[arm]
             if "sigma" in copied and "sigma" in arm_fold and arm_fold["sigma"] is not None:
                 rec["sigma"] = f"{float(arm_fold['sigma']):.12g}"
+            elif "mean_test_sigma" in copied and "mean_test_sigma" in arm_fold and arm_fold["mean_test_sigma"] is not None:
+                rec["sigma"] = f"{float(arm_fold['mean_test_sigma']):.12g}"
             if "lambda" in copied and "lambda" in arm_fold and arm_fold["lambda"] is not None:
                 rec["lambda"] = f"{float(arm_fold['lambda']):.12g}"
+            elif "lambda_mu" in copied and "lambda_mu" in arm_fold and arm_fold["lambda_mu"] is not None:
+                rec["lambda"] = f"{float(arm_fold['lambda_mu']):.12g}"
             if "trees" in copied and "trees" in arm_fold and arm_fold["trees"] is not None:
                 rec["trees"] = arm_fold["trees"]
             elif "base_trees" in copied and "base_trees" in arm_fold and arm_fold["base_trees"] is not None:
@@ -1398,11 +1495,22 @@ def fold_rows_for_arm(result, exp, arm):
             rec["ea_all_count"] = ea_c
             rec["ea_all"] = ea_c / len(mine)
             if spec.probabilistic:
-                sigma = float(arm_fold["sigma"])
-                nlls = [
-                    aft_interval_nll(float(r.get(spec.json_key)), float(r["log2"]), r["censor"], sigma)
-                    for r in mine
-                ]
+                if arm == "hetero-aft-amr":
+                    nlls = [
+                        aft_interval_nll(
+                            float(r.get(spec.json_key)),
+                            float(r["log2"]),
+                            r["censor"],
+                            float(r["hetero_aft_amr_sigma"]),
+                        )
+                        for r in mine
+                    ]
+                else:
+                    sigma = float(arm_fold["sigma"])
+                    nlls = [
+                        aft_interval_nll(float(r.get(spec.json_key)), float(r["log2"]), r["censor"], sigma)
+                        for r in mine
+                    ]
                 rec["interval_nll"] = sum(nlls) / len(nlls)
         out.append(rec)
     return out
@@ -1562,7 +1670,7 @@ def main(argv):
         checks.append(row)
         if result is not None and row["ok"] == "yes":
             exp_arms = set(parse_exp_arms(exp["arms"]))
-            arms = [a for a in ARMS if a == "median" or a in exp_arms]
+            arms = [a for a in ALL_ARMS if a == "median" or a in exp_arms]
             scored.extend(score_arm(result, exp, arm) for arm in arms)
             for arm in arms:
                 fold_rows.extend(fold_rows_for_arm(result, exp, arm))

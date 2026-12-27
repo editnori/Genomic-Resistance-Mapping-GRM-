@@ -1,6 +1,6 @@
 """Predeclared paired contrast scorer for MIC AFT and AMR-hybrid arms.
 
-  python3 -I scripts/mic-aft/compare.py --out DIR --suite <stage1|stage2|all> [--results N] [--lineage N] [--study N] [--species N] SCORE_DIR...
+  python3 -I scripts/mic-aft/compare.py --out DIR --suite <stage1|stage2|all|hetero> [--results N] [--lineage N] [--study N] [--species N] SCORE_DIR...
 
 Each SCORE_DIR is one species' score folder written by scripts/mic-aft/score.py,
 holding scores.tsv and checks.tsv, with expect.tsv in the folder above it.
@@ -22,6 +22,11 @@ Predeclared contrast suites:
       the level). Stage-only suites leave holm_p and holm_below_0.05 blank and
       print their stage-subset Holm values in secondary_holm_p and
       secondary_holm_below_0.05 without deciding.
+  - hetero (exploratory, non-deciding):
+      C8: hetero-aft-amr - linear-aft-amr
+      Standalone exploratory contrast outside the C0-C7 deciding family;
+      always leaves holm_p and holm_below_0.05 blank and marks decides as
+      "no, exploratory non-deciding".
 
 Rules:
   1. Primary metric is EA-exact as an exact Fraction three-draw mean over paired
@@ -78,9 +83,11 @@ SEEDS = DRAW_SEEDS + TWIN_SEEDS
 
 FITTABLE_ARMS = frozenset({
     "released", "ordered", "grouped-holdout", "censored-screen",
-    "aft", "aft-amr", "linear-aft-amr", "amr-plus-k31-resid",
+    "aft", "aft-amr", "linear-aft-amr", "hetero-aft-amr", "amr-plus-k31-resid",
 })
-PROBABILISTIC_ARMS = frozenset({"aft", "aft-amr", "linear-aft-amr", "amr-plus-k31-resid"})
+PROBABILISTIC_ARMS = frozenset({
+    "aft", "aft-amr", "linear-aft-amr", "hetero-aft-amr", "amr-plus-k31-resid",
+})
 
 ALL_VALUES = [
     ("released", "released", DRAW_SEEDS),
@@ -90,6 +97,7 @@ ALL_VALUES = [
     ("aft", "aft", DRAW_SEEDS),
     ("aft-amr", "aft-amr", DRAW_SEEDS),
     ("linear-aft-amr", "linear-aft-amr", DRAW_SEEDS),
+    ("hetero-aft-amr", "hetero-aft-amr", DRAW_SEEDS),
     ("amr-plus-k31-resid", "amr-plus-k31-resid", DRAW_SEEDS),
     ("twin", "released", TWIN_SEEDS),
 ]
@@ -117,6 +125,9 @@ SUITE_PAIRS = {
         ("C5", "aft-amr", "aft"),
         ("C6", "linear-aft-amr", "aft-amr"),
         ("C7", "amr-plus-k31-resid", "aft-amr"),
+    ],
+    "hetero": [
+        ("C8", "hetero-aft-amr", "linear-aft-amr"),
     ],
 }
 
@@ -1066,6 +1077,8 @@ def pair_row(r):
     decides_family = r["suite"] == "all" and r["split"] == "lineage"
     if decides_family:
         decides = "Holm family (C0-C7, 0.05)"
+    elif r["suite"] == "hetero":
+        decides = "no, exploratory non-deciding"
     elif r["split"] == "lineage":
         decides = "no, stage subset"
     else:
@@ -1197,11 +1210,17 @@ def write_tsv(path, columns, rows):
 
 def summary(suite, species, results, by_set, sets, pairs, nll_pairs, censor_rows, beside, left_rows):
     n_split = {s: sum(1 for r in sets if r["split"] == s) for s in SPLITS}
+    if suite == "hetero":
+        score_row_count = sum(len(v) for v in by_set.values())
+    else:
+        score_row_count = sum(
+            1 for v in by_set.values() for (_, arm) in v if arm != "hetero-aft-amr"
+        )
     lines = [
         f"MIC AFT and AMR-hybrid contrast reading (suite: {suite})",
         f"cohort scope: {COHORT_SCOPE}",
         f"results: {results} in {len(species)} species: {', '.join(species)}",
-        f"score rows: {sum(len(v) for v in by_set.values())}",
+        f"score rows: {score_row_count}",
         f"datasets: lineage {n_split['lineage']}, study {n_split['study']}",
         "",
         "primary EA-exact contrasts (better > 0.02, same within 0.02, worse < -0.02; difference = first minus second)",
@@ -1209,6 +1228,13 @@ def summary(suite, species, results, by_set, sets, pairs, nll_pairs, censor_rows
     for r in pairs:
         if r["holm_p"] is not None:
             holm_tail = f", Holm p {p6(r['holm_p'])} (level 0.05)"
+        elif r["secondary_holm_p"] is not None and r["suite"] == "hetero":
+            holm_tail = (
+                f", secondary Holm p {p6(r['secondary_holm_p'])} "
+                f"(level 0.05, decides nothing; exploratory non-deciding)"
+            )
+        elif r["suite"] == "hetero":
+            holm_tail = ", decides nothing; exploratory non-deciding"
         elif r["secondary_holm_p"] is not None:
             holm_tail = (
                 f", secondary Holm p {p6(r['secondary_holm_p'])} "
