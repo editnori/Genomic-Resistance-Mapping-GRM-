@@ -389,6 +389,130 @@ pub fn read_table(text: &str, column: Column, rows: Rows) -> Result<BTreeSet<Str
     Ok(out)
 }
 
+/// One genome's Block-0 + Block-1 AMRFinderPlus feature set (`b01`), matching
+/// `scripts/block-t1/features_t1.py`:
+/// - Block 1: `sym::<symbol>`, plus Layer-2 `intact::<symbol>` / `disrupt::<symbol>`;
+/// - Block 0: `/`-split `sub::<subclass>` rollups, plus drug-specific known-gene
+///   indicators (`rule::program_known_gene`, `rule::program_drug_hits_ge2`,
+///   `rule::program_point_drug_match`, `rule::program_gene_drug_match`) evaluated
+///   via `catalog::drug_rule`, `counts_for_v2`, and `explain_v2` (which read both
+///   `Class` and `Subclass` without emitting coarse `class::` rollup features).
+pub fn read_table_b01(
+    text: &str,
+    rows: Rows,
+    species_slug: &str,
+    drug: &str,
+) -> Result<BTreeSet<String>> {
+    let mut lines = text.lines();
+    let header: Vec<&str> = lines
+        .next()
+        .context("an empty table")?
+        .split('\t')
+        .collect();
+    let at = |name: &str| {
+        header
+            .iter()
+            .position(|h| *h == name)
+            .with_context(|| format!("the table has no column {name:?}"))
+    };
+    let col_sym = at("Element symbol")?;
+    let col_kind = at("Type")?;
+    let col_sub = header.iter().position(|h| *h == "Subclass");
+    let col_cls = header.iter().position(|h| *h == "Class");
+    let col_meth = header.iter().position(|h| *h == "Method");
+    let col_subt = header.iter().position(|h| *h == "Subtype");
+
+    let drug_rule = crate::catalog::drug_rule(drug);
+    let mut out = BTreeSet::new();
+    let mut prog_hits: Vec<crate::catalog::FamilyHit> = Vec::new();
+    let mut n_drug_matches = 0usize;
+    let mut any_point_match = false;
+    let mut any_gene_match = false;
+
+    for (i, line) in lines.enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let cells: Vec<&str> = line.split('\t').collect();
+        ensure!(
+            cells.len() == header.len(),
+            "row {} has {} cells for {} columns",
+            i + 2,
+            cells.len(),
+            header.len()
+        );
+        if rows == Rows::Amr && cells[col_kind] != "AMR" {
+            continue;
+        }
+        let sym = cells[col_sym].trim();
+        ensure!(!sym.is_empty(), "row {} has no Element symbol", i + 2);
+        let method = col_meth.map(|c| cells[c].trim()).unwrap_or("");
+        let subtype = col_subt.map(|c| cells[c].trim()).unwrap_or("");
+        let cls = col_cls.map(|c| cells[c].trim()).unwrap_or("");
+        let sub = col_sub.map(|c| cells[c].trim()).unwrap_or("");
+
+        out.insert(format!("sym::{sym}"));
+        let m_up = method.to_ascii_uppercase();
+        let is_disrupt = m_up.contains("PARTIAL")
+            || m_up.contains("INTERNAL_STOP")
+            || m_up.contains("FRAMESHIFT")
+            || m_up.contains("STOP")
+            || sym.ends_with('*')
+            || sym.contains("fsTer");
+        if is_disrupt {
+            out.insert(format!("disrupt::{sym}"));
+        } else {
+            out.insert(format!("intact::{sym}"));
+        }
+
+        if !sub.is_empty() && sub != "NA" {
+            for part in sub.split('/') {
+                let p = part.trim();
+                if !p.is_empty() && p != "NA" {
+                    out.insert(format!("sub::{p}"));
+                }
+            }
+        }
+
+        if let Some(ref rule) = drug_rule {
+            let hit = crate::catalog::FamilyHit {
+                family: sym.to_string(),
+                group: sym.to_string(),
+                allele: sym.to_string(),
+                containment: 1.0,
+                class: cls.to_string(),
+                subclass: sub.to_string(),
+            };
+            if crate::catalog::counts_for_v2(rule, &hit, species_slug, drug) {
+                n_drug_matches += 1;
+                if subtype.eq_ignore_ascii_case("POINT") || m_up.contains("POINT") {
+                    any_point_match = true;
+                } else {
+                    any_gene_match = true;
+                }
+            }
+            prog_hits.push(hit);
+        }
+    }
+
+    if let Some(ref rule) = drug_rule {
+        if crate::catalog::explain_v2(rule, &prog_hits, species_slug, drug).0 {
+            out.insert("rule::program_known_gene".to_string());
+        }
+        if n_drug_matches >= 2 {
+            out.insert("rule::program_drug_hits_ge2".to_string());
+        }
+        if any_point_match {
+            out.insert("rule::program_point_drug_match".to_string());
+        }
+        if any_gene_match {
+            out.insert("rule::program_gene_drug_match".to_string());
+        }
+    }
+
+    Ok(out)
+}
+
 /// The program's columns over a cohort, from each genome's calls and the
 /// support floor alone: one row per name in byte order whose cohort support
 /// lies in [floor, n - floor], identical patterns kept once, the first.

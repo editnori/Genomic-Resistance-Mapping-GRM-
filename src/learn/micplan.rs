@@ -129,6 +129,14 @@ pub enum Arm {
     /// exact-row `sigma` calibration + breakpoint-guarded dual-head clamping.
     #[serde(rename = "oof-auglag-ens-b1")]
     OofAugLagEnsB1,
+    #[serde(rename = "oof-auglag-ens-b01-origval")]
+    OofAugLagEnsB01OrigVal,
+    #[serde(rename = "oof-auglag-ens-b01")]
+    OofAugLagEnsB01,
+    #[serde(rename = "oof-auglag-ens-b01-k31-guarded")]
+    OofAugLagEnsB01K31Guarded,
+    #[serde(rename = "oof-auglag-ens-b01-k31-shuffled")]
+    OofAugLagEnsB01K31Shuffled,
 }
 
 impl Arm {
@@ -153,6 +161,10 @@ impl Arm {
                     | Arm::CensorAdmetAugLag
                     | Arm::OofAugLagB1
                     | Arm::OofAugLagEnsB1
+                    | Arm::OofAugLagEnsB01OrigVal
+                    | Arm::OofAugLagEnsB01
+                    | Arm::OofAugLagEnsB01K31Guarded
+                    | Arm::OofAugLagEnsB01K31Shuffled
             )
     }
 }
@@ -479,6 +491,43 @@ pub struct FoldFit {
     pub oof_auglag_b1: Option<OofAugLagB1Fold>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oof_auglag_ens_b1: Option<OofAugLagEnsB1Fold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oof_auglag_ens_b01_origval: Option<OofAugLagEnsB1Fold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oof_auglag_ens_b01: Option<OofAugLagEnsB1Fold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oof_auglag_ens_b01_k31_guarded: Option<OofAugLagEnsB01K31Fold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oof_auglag_ens_b01_k31_shuffled: Option<OofAugLagEnsB01K31Fold>,
+}
+
+/// One fold's summary for Wave 2B Upgrade 1 `oof-auglag-ens-b01-k31-guarded`
+/// (and its shuffled-K31 negative control): Stage-1 `b01` 3-head ensemble +
+/// 1-SE guarded lineage-stratified CMH K31 residual strictly inside outer train.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct OofAugLagEnsB01K31Fold {
+    pub k31_admitted: bool,
+    pub k31_shuffled: bool,
+    pub k31_residual_trees: usize,
+    pub k31_candidates: usize,
+    pub guard_valid_folds: usize,
+    pub guard_mean_delta_cmae: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_se_delta_cmae: Option<f64>,
+    pub guard_base_oof_cmae: f64,
+    pub guard_aug_oof_cmae: f64,
+    pub guard_base_oof_exact_mae: f64,
+    pub guard_aug_oof_exact_mae: f64,
+    pub base_head_trees: [usize; 3],
+    pub base_head_weights: [f64; 3],
+    pub lambda_cens: f64,
+    pub oof_sigma: f64,
+    pub l_plate: f64,
+    pub u_plate: f64,
+    pub test_nll_latent: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_nll_exact_latent: Option<f64>,
+    pub clinical_disagreements_vs_latent: usize,
 }
 
 /// The ordered model in one fold.
@@ -563,6 +612,22 @@ pub struct TestedMic {
     /// Wave 12B `oof-auglag-ens-b1` unclamped latent head (for interval NLL & clinical calls).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oof_auglag_ens_b1_latent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oof_auglag_ens_b01_origval: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oof_auglag_ens_b01_origval_latent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oof_auglag_ens_b01: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oof_auglag_ens_b01_latent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oof_auglag_ens_b01_k31_guarded: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oof_auglag_ens_b01_k31_guarded_latent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oof_auglag_ens_b01_k31_shuffled: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oof_auglag_ens_b01_k31_shuffled_latent: Option<f64>,
 }
 
 /// The arms on one plan. Per-sample vectors are in sample order; None for a
@@ -588,6 +653,10 @@ pub struct PlanFit {
     pub censoradmet_auglag_unavailable: Option<String>,
     pub oof_auglag_b1_unavailable: Option<String>,
     pub oof_auglag_ens_b1_unavailable: Option<String>,
+    pub oof_auglag_ens_b01_origval_unavailable: Option<String>,
+    pub oof_auglag_ens_b01_unavailable: Option<String>,
+    pub oof_auglag_ens_b01_k31_guarded_unavailable: Option<String>,
+    pub oof_auglag_ens_b01_k31_shuffled_unavailable: Option<String>,
     /// Genomes with an MIC that the plan tests or trains, and exact ones.
     pub n_mic: usize,
     pub n_exact: usize,
@@ -612,6 +681,14 @@ pub struct PlanFit {
     pub oof_auglag_b1_latent: Vec<Option<f64>>,
     pub oof_auglag_ens_b1: Vec<Option<f64>>,
     pub oof_auglag_ens_b1_latent: Vec<Option<f64>>,
+    pub oof_auglag_ens_b01_origval: Vec<Option<f64>>,
+    pub oof_auglag_ens_b01_origval_latent: Vec<Option<f64>>,
+    pub oof_auglag_ens_b01: Vec<Option<f64>>,
+    pub oof_auglag_ens_b01_latent: Vec<Option<f64>>,
+    pub oof_auglag_ens_b01_k31_guarded: Vec<Option<f64>>,
+    pub oof_auglag_ens_b01_k31_guarded_latent: Vec<Option<f64>>,
+    pub oof_auglag_ens_b01_k31_shuffled: Vec<Option<f64>>,
+    pub oof_auglag_ens_b01_k31_shuffled_latent: Vec<Option<f64>>,
 }
 
 impl PlanFit {
@@ -644,6 +721,16 @@ impl PlanFit {
                     oof_auglag_b1_latent: self.oof_auglag_b1_latent[i],
                     oof_auglag_ens_b1: self.oof_auglag_ens_b1[i],
                     oof_auglag_ens_b1_latent: self.oof_auglag_ens_b1_latent[i],
+                    oof_auglag_ens_b01_origval: self.oof_auglag_ens_b01_origval[i],
+                    oof_auglag_ens_b01_origval_latent: self.oof_auglag_ens_b01_origval_latent[i],
+                    oof_auglag_ens_b01: self.oof_auglag_ens_b01[i],
+                    oof_auglag_ens_b01_latent: self.oof_auglag_ens_b01_latent[i],
+                    oof_auglag_ens_b01_k31_guarded: self.oof_auglag_ens_b01_k31_guarded[i],
+                    oof_auglag_ens_b01_k31_guarded_latent: self
+                        .oof_auglag_ens_b01_k31_guarded_latent[i],
+                    oof_auglag_ens_b01_k31_shuffled: self.oof_auglag_ens_b01_k31_shuffled[i],
+                    oof_auglag_ens_b01_k31_shuffled_latent: self
+                        .oof_auglag_ens_b01_k31_shuffled_latent[i],
                 })
             })
             .collect()
@@ -707,6 +794,10 @@ pub fn refused(why: String, arms: &[Arm], mic: &[Option<Mic>], roles: &[Role]) -
         censoradmet_auglag_unavailable: None,
         oof_auglag_b1_unavailable: None,
         oof_auglag_ens_b1_unavailable: None,
+        oof_auglag_ens_b01_origval_unavailable: None,
+        oof_auglag_ens_b01_unavailable: None,
+        oof_auglag_ens_b01_k31_guarded_unavailable: None,
+        oof_auglag_ens_b01_k31_shuffled_unavailable: None,
         n_mic: (0..n).filter(used).count(),
         n_exact: (0..n)
             .filter(used)
@@ -733,6 +824,14 @@ pub fn refused(why: String, arms: &[Arm], mic: &[Option<Mic>], roles: &[Role]) -
         oof_auglag_b1_latent: vec![None; n],
         oof_auglag_ens_b1: vec![None; n],
         oof_auglag_ens_b1_latent: vec![None; n],
+        oof_auglag_ens_b01_origval: vec![None; n],
+        oof_auglag_ens_b01_origval_latent: vec![None; n],
+        oof_auglag_ens_b01: vec![None; n],
+        oof_auglag_ens_b01_latent: vec![None; n],
+        oof_auglag_ens_b01_k31_guarded: vec![None; n],
+        oof_auglag_ens_b01_k31_guarded_latent: vec![None; n],
+        oof_auglag_ens_b01_k31_shuffled: vec![None; n],
+        oof_auglag_ens_b01_k31_shuffled_latent: vec![None; n],
     }
 }
 
@@ -1531,9 +1630,423 @@ fn mean_exact_interval_nll(
     (count > 0).then(|| sum / count as f64)
 }
 
+/// Row-prevalence-weighted censored-tail-balanced validation loss:
+/// exact empirical mean censored MAE across ALL rows in `mask`
+/// (`(exact_sum + cens_sum) / (exact_n + cens_n)`), automatically weighting
+/// censored tails by their empirical cohort prevalence while preserving exact
+/// row accuracy on predominantly exact cohorts (e.g. nalidixic acid).
+fn tail_balanced_val_loss(
+    pred: &[f64],
+    value: &[f64],
+    censor: &[Censor],
+    mask: &Bits,
+) -> (f64, Option<f64>, Option<f64>) {
+    let (mut exact_sum, mut exact_n) = (0.0, 0usize);
+    let (mut cens_sum, mut cens_n) = (0.0, 0usize);
+    for i in mask.iter_ones() {
+        match censor[i] {
+            Censor::Exact => {
+                exact_sum += (pred[i] - value[i]).abs();
+                exact_n += 1;
+            }
+            Censor::AtMost => {
+                cens_sum += (pred[i] - value[i]).max(0.0);
+                cens_n += 1;
+            }
+            Censor::Above => {
+                cens_sum += ((value[i] + 1.0) - pred[i]).max(0.0);
+                cens_n += 1;
+            }
+        }
+    }
+    let val_exact_mae = (exact_n > 0).then(|| exact_sum / exact_n as f64);
+    let val_cens_violation = (cens_n > 0).then(|| cens_sum / cens_n as f64);
+    let tot_n = exact_n + cens_n;
+    let all_cmae = if tot_n == 0 {
+        f64::INFINITY
+    } else {
+        (exact_sum + cens_sum) / tot_n as f64
+    };
+    let score = match (val_exact_mae, val_cens_violation) {
+        (Some(ex), Some(_)) => 0.5 * ex + 0.5 * all_cmae,
+        (Some(ex), None) => ex,
+        (None, Some(_)) => all_cmae,
+        (None, None) => f64::INFINITY,
+    };
+    (score, val_exact_mae, val_cens_violation)
+}
+
+/// Optimal 0-feature scalar offset `delta_0` minimizing `AugLagCensored` loss
+/// on `fit_m` around `base_margin`, so Stage-2 K31 residual trees cannot gain
+/// spurious lift from noise splits merely re-centering Stage-1's intercept.
+fn fit_auglag_scalar_offset(
+    base_margin: &[f64],
+    value: &[f64],
+    censor: &[Censor],
+    fit_m: &Bits,
+    w_exact: f64,
+    lambda_cens: f64,
+) -> f64 {
+    let eval = |delta: f64| -> f64 {
+        let mut s = 0.0;
+        for i in fit_m.iter_ones() {
+            let p = base_margin[i] + delta;
+            match censor[i] {
+                Censor::Exact => {
+                    let r = p - value[i];
+                    s += 0.5 * w_exact * r * r;
+                }
+                Censor::AtMost => {
+                    let v = (p - value[i]).max(0.0);
+                    s += 0.5 * lambda_cens * v * v;
+                }
+                Censor::Above => {
+                    let v = ((value[i] + 1.0) - p).max(0.0);
+                    s += 0.5 * lambda_cens * v * v;
+                }
+            }
+        }
+        s
+    };
+    let mut a = -4.0_f64;
+    let mut b = 4.0_f64;
+    let phi = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let mut c = b - phi * (b - a);
+    let mut d = a + phi * (b - a);
+    let mut fc = eval(c);
+    let mut fd = eval(d);
+    for _ in 0..48 {
+        if fc < fd {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - phi * (b - a);
+            fc = eval(c);
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + phi * (b - a);
+            fd = eval(d);
+        }
+    }
+    if fc < fd { c } else { d }
+}
+
+fn all_row_censored_mae(pred: &[f64], value: &[f64], censor: &[Censor], mask: &Bits) -> f64 {
+    let (mut sum, mut count) = (0.0, 0usize);
+    for i in mask.iter_ones() {
+        if !pred[i].is_finite() {
+            continue;
+        }
+        let err = match censor[i] {
+            Censor::Exact => (pred[i] - value[i]).abs(),
+            Censor::AtMost => (pred[i] - value[i]).max(0.0),
+            Censor::Above => ((value[i] + 1.0) - pred[i]).max(0.0),
+        };
+        sum += err;
+        count += 1;
+    }
+    if count == 0 {
+        f64::INFINITY
+    } else {
+        sum / count as f64
+    }
+}
+
+fn exact_only_mae(pred: &[f64], value: &[f64], censor: &[Censor], mask: &Bits) -> f64 {
+    let (mut sum, mut count) = (0.0, 0usize);
+    for i in mask.iter_ones() {
+        if censor[i] == Censor::Exact && pred[i].is_finite() {
+            sum += (pred[i] - value[i]).abs();
+            count += 1;
+        }
+    }
+    if count == 0 {
+        f64::INFINITY
+    } else {
+        sum / count as f64
+    }
+}
+
+/// Calibrate predictive scale `sigma` on ALL inner-OOF rows (exact + censored interval NLL)
+/// over `[OOF_SIGMA_MIN, OOF_SIGMA_MAX]` via golden-section search in log-sigma space.
+fn calibrate_all_row_oof_sigma(
+    oof_pred: &[f64],
+    value: &[f64],
+    censor: &[Censor],
+    mask: &Bits,
+) -> (f64, usize, f64) {
+    let exact_n = mask
+        .iter_ones()
+        .filter(|&i| censor[i] == Censor::Exact && oof_pred[i].is_finite())
+        .count();
+    let any_n = mask
+        .iter_ones()
+        .filter(|&i| oof_pred[i].is_finite())
+        .count();
+    if any_n == 0 {
+        return (1.0_f64, exact_n, f64::NAN);
+    }
+    let eval = |log_s: f64| -> f64 {
+        let s = log_s.exp();
+        let (mut sum, mut cnt) = (0.0, 0usize);
+        for i in mask.iter_ones() {
+            if oof_pred[i].is_finite() {
+                sum += gbt::aft_interval_nll(oof_pred[i], value[i], censor[i], s);
+                cnt += 1;
+            }
+        }
+        if cnt == 0 {
+            f64::INFINITY
+        } else {
+            sum / cnt as f64
+        }
+    };
+    let mut a = gbt::OOF_SIGMA_MIN.ln();
+    let mut b = gbt::OOF_SIGMA_MAX.ln();
+    let phi = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let mut c = b - phi * (b - a);
+    let mut d = a + phi * (b - a);
+    let mut fc = eval(c);
+    let mut fd = eval(d);
+    for _ in 0..48 {
+        if fc < fd {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - phi * (b - a);
+            fc = eval(c);
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + phi * (b - a);
+            fd = eval(d);
+        }
+    }
+    let best_log = if fc < fd { c } else { d };
+    let sigma = best_log.exp().clamp(gbt::OOF_SIGMA_MIN, gbt::OOF_SIGMA_MAX);
+    let exact_nll =
+        mean_exact_interval_nll(oof_pred, value, censor, mask, sigma).unwrap_or(f64::NAN);
+    (sigma, exact_n, exact_nll)
+}
+
+/// Fits the 3-head censored GBT ensemble using symmetric `tail_balanced_val_loss`
+/// (`val_exact_mae + 1.0 * val_cens_violation`) for head weighting and validation scoring.
+#[allow(clippy::too_many_arguments)]
+fn fit_three_head_ensemble_tail_balanced(
+    cx: &BitMatrix,
+    value: &[f64],
+    censor: &[Censor],
+    fit_m: &Bits,
+    val: &Bits,
+    feats: &[u32],
+    params: &GbtParams,
+    lambda_cens: f64,
+) -> ThreeHeadEnsembleFit {
+    let p_al = *params;
+    let p_ph = GbtParams {
+        seed: params.seed.wrapping_add(10_007),
+        ..*params
+    };
+    let p_l1 = GbtParams {
+        seed: params.seed.wrapping_add(20_011),
+        ..*params
+    };
+    let m_al = gbt::fit(
+        cx,
+        &Objective::AugLagCensored {
+            value,
+            censor,
+            w_exact: gbt::AUGLAG_W_EXACT,
+            lambda_cens,
+        },
+        fit_m,
+        val,
+        feats,
+        &p_al,
+    );
+    let m_ph = gbt::fit(
+        cx,
+        &Objective::PseudoHuberCensored {
+            value,
+            censor,
+            delta: gbt::PSEUDO_HUBER_DELTA,
+            lambda_cens,
+        },
+        fit_m,
+        val,
+        feats,
+        &p_ph,
+    );
+    let m_l1 = gbt::fit(
+        cx,
+        &Objective::L1Censored {
+            value,
+            censor,
+            eps: gbt::L1_CENSORED_EPS,
+            lambda_cens,
+        },
+        fit_m,
+        val,
+        feats,
+        &p_l1,
+    );
+    let pred_al = m_al.margin(cx);
+    let pred_ph = m_ph.margin(cx);
+    let pred_l1 = m_l1.margin(cx);
+
+    let l_al = tail_balanced_val_loss(&pred_al, value, censor, val).0;
+    let l_ph = tail_balanced_val_loss(&pred_ph, value, censor, val).0;
+    let l_l1 = tail_balanced_val_loss(&pred_l1, value, censor, val).0;
+    let head_weights = bounded_inverse_loss_weights([l_al, l_ph, l_l1]);
+
+    let pred: Vec<f64> = (0..cx.cols)
+        .map(|i| {
+            head_weights[0] * pred_al[i]
+                + head_weights[1] * pred_ph[i]
+                + head_weights[2] * pred_l1[i]
+        })
+        .collect();
+    let (val_score, val_exact_mae, val_cens_violation) =
+        tail_balanced_val_loss(&pred, value, censor, val);
+    ThreeHeadEnsembleFit {
+        pred,
+        head_weights,
+        head_trees: [m_al.trees.len(), m_ph.trees.len(), m_l1.trees.len()],
+        val_score,
+        val_exact_mae,
+        val_cens_violation,
+    }
+}
+
+/// Lineage-stratified CMH screening of K31 features strictly on `fit_m`:
+/// unions top `budget/2` K31 features ranked by CMH(K31, y | lineage) and
+/// top `budget/2` K31 features ranked by CMH(K31, underpredicted_tail | lineage)
+/// where `underpredicted_tail` flags training isolates whose MIC (exact or right-censored)
+/// exceeds Stage-1 `base_margin` by > 0.5 dilutions. Zero leakage outside `fit_m`.
+#[allow(clippy::too_many_arguments)]
+fn screen_k31_cmh_for_mic_residual(
+    k31_cx: &BitMatrix,
+    y: &Bits,
+    value: &[f64],
+    censor: &[Censor],
+    base_margin: &[f64],
+    fit_m: &Bits,
+    lineage: &[u32],
+    budget: usize,
+) -> Vec<u32> {
+    if k31_cx.rows <= budget {
+        return (0..k31_cx.rows as u32).collect();
+    }
+    let half = (budget / 2).max(1);
+    let s_y = crate::learn::screen_arm::cmh_screen(k31_cx, y, fit_m, lineage, half);
+    // Residual-positive target strictly on `fit_m`: underpredicted Exact or Above rows.
+    let mut resid_pos = Bits::zeros(k31_cx.cols);
+    let mut n_pos = 0usize;
+    let mut n_tot = 0usize;
+    for i in fit_m.iter_ones() {
+        n_tot += 1;
+        let under = match censor[i] {
+            Censor::Exact => (value[i] - base_margin[i]) > 0.5,
+            Censor::Above => ((value[i] + 1.0) - base_margin[i]) > 0.5,
+            Censor::AtMost => false,
+        };
+        if under {
+            resid_pos.insert(i);
+            n_pos += 1;
+        }
+    }
+    let mut kept: Vec<u32> = Vec::with_capacity(budget);
+    let mut seen: std::collections::HashSet<u32> =
+        std::collections::HashSet::with_capacity(budget * 2);
+    if n_pos > 0 && n_pos < n_tot {
+        let s_r = crate::learn::screen_arm::cmh_screen(k31_cx, &resid_pos, fit_m, lineage, half);
+        // Interleave y-CMH and residual-CMH up to budget
+        let max_len = s_y.feats.len().max(s_r.feats.len());
+        for idx in 0..max_len {
+            if idx < s_y.feats.len() {
+                let f = s_y.feats[idx];
+                if seen.insert(f) {
+                    kept.push(f);
+                    if kept.len() >= budget {
+                        break;
+                    }
+                }
+            }
+            if idx < s_r.feats.len() {
+                let f = s_r.feats[idx];
+                if seen.insert(f) {
+                    kept.push(f);
+                    if kept.len() >= budget {
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        let s_full = crate::learn::screen_arm::cmh_screen(k31_cx, y, fit_m, lineage, budget);
+        kept = s_full.feats;
+    }
+    kept
+}
+
+/// Deterministically permute sample columns of `x` independently within `train`
+/// and within `test` (for the shuffled-K31 negative control).
+fn permute_bitmatrix_columns_within_split(
+    x: &BitMatrix,
+    train: &Bits,
+    test: &Bits,
+    seed: u64,
+) -> BitMatrix {
+    use rand::SeedableRng;
+    use rand::seq::SliceRandom;
+    use rand_chacha::ChaCha8Rng;
+    use rayon::prelude::*;
+    let n = x.cols;
+    let mut perm: Vec<usize> = (0..n).collect();
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let tr_idx: Vec<usize> = train.iter_ones().collect();
+    let mut tr_shuf = tr_idx.clone();
+    tr_shuf.shuffle(&mut rng);
+    for (&orig, &src) in tr_idx.iter().zip(tr_shuf.iter()) {
+        perm[orig] = src;
+    }
+    let te_idx: Vec<usize> = test.iter_ones().collect();
+    let mut te_shuf = te_idx.clone();
+    te_shuf.shuffle(&mut rng);
+    for (&orig, &src) in te_idx.iter().zip(te_shuf.iter()) {
+        perm[orig] = src;
+    }
+    let words = x.words;
+    let mut data = vec![0u64; x.rows * words];
+    data.par_chunks_mut(words)
+        .enumerate()
+        .for_each(|(r, dst_row)| {
+            let src_row = x.row(r);
+            for (dst_c, &src_c) in perm.iter().enumerate() {
+                if crate::bits::get(src_row, src_c) {
+                    dst_row[dst_c >> 6] |= 1u64 << (dst_c & 63);
+                }
+            }
+        });
+    BitMatrix {
+        rows: x.rows,
+        cols: n,
+        words,
+        data,
+    }
+}
+
+/// One inner-CV Stage-1 `b01` fit cached for guarded K31 residual screening:
+/// `(inner_fit, inner_es, inner_val, base_margin)`.
+type InnerStage1Fit = (Bits, Bits, Bits, Vec<f64>);
+
 struct FoldCtx<'a> {
     x: &'a BitMatrix,
     program_x: Option<&'a BitMatrix>,
+    program_b01_x: Option<&'a BitMatrix>,
     y: &'a Bits,
     value: &'a [f64],
     censor: &'a [Censor],
@@ -1560,6 +2073,10 @@ struct GroupedWant {
     censoradmet_auglag: bool,
     oof_auglag_b1: bool,
     oof_auglag_ens_b1: bool,
+    oof_auglag_ens_b01_origval: bool,
+    oof_auglag_ens_b01: bool,
+    oof_auglag_ens_b01_k31_guarded: bool,
+    oof_auglag_ens_b01_k31_shuffled: bool,
 }
 
 impl GroupedWant {
@@ -1577,6 +2094,10 @@ impl GroupedWant {
             || self.censoradmet_auglag
             || self.oof_auglag_b1
             || self.oof_auglag_ens_b1
+            || self.oof_auglag_ens_b01_origval
+            || self.oof_auglag_ens_b01
+            || self.oof_auglag_ens_b01_k31_guarded
+            || self.oof_auglag_ens_b01_k31_shuffled
     }
 }
 
@@ -1729,7 +2250,19 @@ impl FoldCtx<'_> {
                     out.oof_auglag_b1_unavailable = Some(msg.clone());
                 }
                 if want.oof_auglag_ens_b1 {
-                    out.oof_auglag_ens_b1_unavailable = Some(msg);
+                    out.oof_auglag_ens_b1_unavailable = Some(msg.clone());
+                }
+                if want.oof_auglag_ens_b01_origval {
+                    out.oof_auglag_ens_b01_origval_unavailable = Some(msg.clone());
+                }
+                if want.oof_auglag_ens_b01 {
+                    out.oof_auglag_ens_b01_unavailable = Some(msg.clone());
+                }
+                if want.oof_auglag_ens_b01_k31_guarded {
+                    out.oof_auglag_ens_b01_k31_guarded_unavailable = Some(msg.clone());
+                }
+                if want.oof_auglag_ens_b01_k31_shuffled {
+                    out.oof_auglag_ens_b01_k31_shuffled_unavailable = Some(msg);
                 }
                 return;
             }
@@ -2730,7 +3263,7 @@ impl FoldCtx<'_> {
                                         test_nll_latent,
                                         test_nll_exact_latent,
                                         clinical_disagreements_vs_latent: disagreements,
-                                        holdout: holdout_info,
+                                        holdout: holdout_info.clone(),
                                         screen: src_screen_stats,
                                     });
                                 }
@@ -2746,6 +3279,578 @@ impl FoldCtx<'_> {
                         out.oof_auglag_ens_b1_unavailable = Some(format!(
                             "fold {f}'s oof-auglag-ens-b1 fits produced no finite validation error"
                         ));
+                    }
+                }
+            }
+        }
+        // Wave 2B Upgrade 1: Block-0 + Block-1 (`b01`) and 1-SE guarded CMH K31 residual
+        let want_b01_any = want.oof_auglag_ens_b01_origval
+            || want.oof_auglag_ens_b01
+            || want.oof_auglag_ens_b01_k31_guarded
+            || want.oof_auglag_ens_b01_k31_shuffled;
+        if want_b01_any {
+            let b01_raw_x = self.program_b01_x.or(self.program_x).unwrap_or(self.x);
+            let b01_source = if self.program_b01_x.is_some() {
+                "block0_block1_program"
+            } else if self.program_x.is_some() {
+                "block1_program_fallback"
+            } else {
+                "k31_fallback"
+            };
+            let b01_cx = training_candidates(b01_raw_x, &fit_m, self.min_support).0;
+            let (b01_feats, b01_screen_stats) = screen_mic_censored(
+                &b01_cx,
+                self.value,
+                self.censor,
+                &fit_m,
+                self.cfg.screened_features,
+                min_comp,
+            );
+            let bounds = gbt::compute_guarded_plate_bounds(
+                self.value,
+                self.censor,
+                train,
+                fold.breakpoint.map(|b| b.r_above),
+            );
+            let oof_seed = self.cfg.seed.wrapping_add(f as u64).wrapping_add(70_003);
+
+            // (c0) Ablation: b01 features with original 0.25 censored validation weight & exact-only sigma
+            if want.oof_auglag_ens_b01_origval {
+                let mut best_ov: Option<(f64, ThreeHeadEnsembleFit)> = None;
+                for &lambda_cens in &gbt::AUGLAG_LAMBDAS {
+                    let ens = fit_three_head_ensemble(
+                        &b01_cx,
+                        self.value,
+                        self.censor,
+                        &fit_m,
+                        &val,
+                        &b01_feats,
+                        p,
+                        lambda_cens,
+                    );
+                    if ens.val_score.is_finite()
+                        && best_ov
+                            .as_ref()
+                            .is_none_or(|b| ens.val_score < b.1.val_score)
+                    {
+                        best_ov = Some((lambda_cens, ens));
+                    }
+                }
+                if let Some((lambda_cens, ens)) = best_ov {
+                    match calibrate_auglag_ens_inner_oof_sigma(
+                        b01_raw_x,
+                        self.y,
+                        self.value,
+                        self.censor,
+                        train,
+                        self.min_support,
+                        self.cfg,
+                        self.grouping,
+                        p,
+                        lambda_cens,
+                        oof_seed,
+                    ) {
+                        Ok((oof_sigma, oof_exact_rows, oof_exact_nll, _, oof_grouping)) => {
+                            let test_nll_latent = mean_interval_nll(
+                                &ens.pred,
+                                self.value,
+                                self.censor,
+                                test,
+                                oof_sigma,
+                            );
+                            let test_nll_exact_latent = mean_exact_interval_nll(
+                                &ens.pred,
+                                self.value,
+                                self.censor,
+                                test,
+                                oof_sigma,
+                            );
+                            let mut disagreements = 0usize;
+                            for i in test.iter_ones() {
+                                let dh = bounds.dual_head_predict(ens.pred[i], oof_sigma);
+                                if let Some(bp) = fold.breakpoint
+                                    && dh.clinical_resistant(bp.r_above)
+                                        != dh.clamped_clinical_resistant(bp.r_above)
+                                {
+                                    disagreements += 1;
+                                }
+                                out.oof_auglag_ens_b01_origval_latent[i] = Some(dh.mu_latent);
+                                out.oof_auglag_ens_b01_origval[i] = Some(dh.mu_point_clamped);
+                            }
+                            fold.oof_auglag_ens_b01_origval = Some(OofAugLagEnsB1Fold {
+                                head_trees: ens.head_trees,
+                                trees: ens.head_trees.iter().sum(),
+                                head_weights: ens.head_weights,
+                                candidates: b01_cx.rows,
+                                feature_source: b01_source.to_string(),
+                                w_exact: gbt::AUGLAG_W_EXACT,
+                                pseudo_huber_delta: gbt::PSEUDO_HUBER_DELTA,
+                                l1_eps: gbt::L1_CENSORED_EPS,
+                                lambda_cens,
+                                val_exact_anchored_loss: ens.val_score,
+                                val_exact_mae: ens.val_exact_mae,
+                                val_cens_violation: ens.val_cens_violation,
+                                oof_sigma,
+                                oof_exact_rows,
+                                oof_exact_nll: oof_exact_nll.is_finite().then_some(oof_exact_nll),
+                                oof_grouping,
+                                l_plate: bounds.l_plate,
+                                u_plate: bounds.u_plate,
+                                test_nll_latent,
+                                test_nll_exact_latent,
+                                clinical_disagreements_vs_latent: disagreements,
+                                holdout: holdout_info.clone(),
+                                screen: b01_screen_stats.clone(),
+                            });
+                        }
+                        Err(why) => {
+                            out.oof_auglag_ens_b01_origval_unavailable = Some(why);
+                        }
+                    }
+                } else {
+                    out.oof_auglag_ens_b01_origval_unavailable = Some("no finite fit".into());
+                }
+            }
+
+            // (c) Upgrade 1 Stage-1 `oof-auglag-ens-b01` (shared by `b01`, `k31-guarded`, `k31-shuffled`)
+            let want_stage1 = want.oof_auglag_ens_b01
+                || want.oof_auglag_ens_b01_k31_guarded
+                || want.oof_auglag_ens_b01_k31_shuffled;
+            if want_stage1 {
+                let mut best_b01: Option<(f64, ThreeHeadEnsembleFit)> = None;
+                for &lambda_cens in &gbt::AUGLAG_LAMBDAS {
+                    let ens = fit_three_head_ensemble_tail_balanced(
+                        &b01_cx,
+                        self.value,
+                        self.censor,
+                        &fit_m,
+                        &val,
+                        &b01_feats,
+                        p,
+                        lambda_cens,
+                    );
+                    if ens.val_score.is_finite()
+                        && best_b01
+                            .as_ref()
+                            .is_none_or(|b| ens.val_score < b.1.val_score)
+                    {
+                        best_b01 = Some((lambda_cens, ens));
+                    }
+                }
+                if let Some((lambda_cens, ens_b01)) = best_b01 {
+                    // Build grouped inner-OOF folds ONCE for `b01` sigma AND K31 1-SE guard!
+                    match resolve_inner_oof_folds(
+                        train,
+                        self.y,
+                        self.grouping,
+                        OOF_INNER_FOLDS,
+                        oof_seed,
+                    ) {
+                        Ok((inner_folds, oof_grouping)) => {
+                            let n_cols = self.x.cols;
+                            let mut base_oof = vec![f64::NAN; n_cols];
+                            let mut inner_stage1_fits: Vec<Option<InnerStage1Fit>> =
+                                Vec::with_capacity(inner_folds.len());
+
+                            for (j, inner_val) in inner_folds.iter().enumerate() {
+                                let inner_tr_all = train.and_not(inner_val);
+                                if inner_tr_all.count() < 2 {
+                                    let b0 = gbt::auglag_censored_base(
+                                        self.value,
+                                        self.censor,
+                                        gbt::AUGLAG_W_EXACT,
+                                        lambda_cens,
+                                        &inner_tr_all,
+                                    );
+                                    for i in inner_val.iter_ones() {
+                                        base_oof[i] = b0;
+                                    }
+                                    inner_stage1_fits.push(None);
+                                    continue;
+                                }
+                                let split_seed =
+                                    oof_seed.wrapping_add((j as u64 + 1).wrapping_mul(1009));
+                                match mic_grouped_holdout(
+                                    &inner_tr_all,
+                                    self.y,
+                                    self.grouping,
+                                    0.15,
+                                    split_seed,
+                                ) {
+                                    Ok((inner_fit, inner_es, _)) => {
+                                        let cx_j = training_candidates(
+                                            b01_raw_x,
+                                            &inner_fit,
+                                            self.min_support,
+                                        )
+                                        .0;
+                                        let (feats_j, _) = screen_mic_censored(
+                                            &cx_j,
+                                            self.value,
+                                            self.censor,
+                                            &inner_fit,
+                                            self.cfg.screened_features,
+                                            min_comp,
+                                        );
+                                        let inner_params = GbtParams {
+                                            seed: p
+                                                .seed
+                                                .wrapping_add(500_009)
+                                                .wrapping_add((j as u64 + 1).wrapping_mul(997)),
+                                            ..*p
+                                        };
+                                        let ens_j = fit_three_head_ensemble_tail_balanced(
+                                            &cx_j,
+                                            self.value,
+                                            self.censor,
+                                            &inner_fit,
+                                            &inner_es,
+                                            &feats_j,
+                                            &inner_params,
+                                            lambda_cens,
+                                        );
+                                        for i in inner_val.iter_ones() {
+                                            base_oof[i] = ens_j.pred[i];
+                                        }
+                                        inner_stage1_fits.push(Some((
+                                            inner_fit,
+                                            inner_es,
+                                            inner_val.clone(),
+                                            ens_j.pred,
+                                        )));
+                                    }
+                                    Err(_) => {
+                                        let b0 = gbt::auglag_censored_base(
+                                            self.value,
+                                            self.censor,
+                                            gbt::AUGLAG_W_EXACT,
+                                            lambda_cens,
+                                            &inner_tr_all,
+                                        );
+                                        for i in inner_val.iter_ones() {
+                                            base_oof[i] = b0;
+                                        }
+                                        inner_stage1_fits.push(None);
+                                    }
+                                }
+                            }
+
+                            let (b01_sigma, b01_exact_rows, b01_exact_nll) =
+                                calibrate_all_row_oof_sigma(
+                                    &base_oof,
+                                    self.value,
+                                    self.censor,
+                                    train,
+                                );
+
+                            if want.oof_auglag_ens_b01 {
+                                let test_nll_latent = mean_interval_nll(
+                                    &ens_b01.pred,
+                                    self.value,
+                                    self.censor,
+                                    test,
+                                    b01_sigma,
+                                );
+                                let test_nll_exact_latent = mean_exact_interval_nll(
+                                    &ens_b01.pred,
+                                    self.value,
+                                    self.censor,
+                                    test,
+                                    b01_sigma,
+                                );
+                                let mut disagreements = 0usize;
+                                for i in test.iter_ones() {
+                                    let dh = bounds.dual_head_predict(ens_b01.pred[i], b01_sigma);
+                                    if let Some(bp) = fold.breakpoint
+                                        && dh.clinical_resistant(bp.r_above)
+                                            != dh.clamped_clinical_resistant(bp.r_above)
+                                    {
+                                        disagreements += 1;
+                                    }
+                                    out.oof_auglag_ens_b01_latent[i] = Some(dh.mu_latent);
+                                    out.oof_auglag_ens_b01[i] = Some(dh.mu_point_clamped);
+                                }
+                                fold.oof_auglag_ens_b01 = Some(OofAugLagEnsB1Fold {
+                                    head_trees: ens_b01.head_trees,
+                                    trees: ens_b01.head_trees.iter().sum(),
+                                    head_weights: ens_b01.head_weights,
+                                    candidates: b01_cx.rows,
+                                    feature_source: b01_source.to_string(),
+                                    w_exact: gbt::AUGLAG_W_EXACT,
+                                    pseudo_huber_delta: gbt::PSEUDO_HUBER_DELTA,
+                                    l1_eps: gbt::L1_CENSORED_EPS,
+                                    lambda_cens,
+                                    val_exact_anchored_loss: ens_b01.val_score,
+                                    val_exact_mae: ens_b01.val_exact_mae,
+                                    val_cens_violation: ens_b01.val_cens_violation,
+                                    oof_sigma: b01_sigma,
+                                    oof_exact_rows: b01_exact_rows,
+                                    oof_exact_nll: b01_exact_nll
+                                        .is_finite()
+                                        .then_some(b01_exact_nll),
+                                    oof_grouping: oof_grouping.clone(),
+                                    l_plate: bounds.l_plate,
+                                    u_plate: bounds.u_plate,
+                                    test_nll_latent,
+                                    test_nll_exact_latent,
+                                    clinical_disagreements_vs_latent: disagreements,
+                                    holdout: holdout_info.clone(),
+                                    screen: b01_screen_stats.clone(),
+                                });
+                            }
+
+                            // Helper closure for (d) real K31 guarded & (e) shuffled K31 negative control
+                            let default_lin = vec![0u32; n_cols];
+                            let lineage_slice: &[u32] = self
+                                .grouping
+                                .map(|g| g.lineages.unwrap_or(g.primary))
+                                .unwrap_or(&default_lin);
+
+                            let run_k31_guarded = |k31_mat: &BitMatrix, is_shuffled: bool| -> (Vec<f64>, f64, OofAugLagEnsB01K31Fold) {
+                                // Center each inner Stage-1 margin with optimal 0-feature scalar offset
+                                // so noise K31 splits cannot cheat by merely shifting Stage-1's intercept!
+                                let mut base_ctr_oof = base_oof.clone();
+                                let mut aug_oof = base_oof.clone();
+                                let mut fold_diffs: Vec<f64> = Vec::new();
+                                for (j, slot) in inner_stage1_fits.iter().enumerate() {
+                                    let Some((inner_fit, inner_es, inner_val, base_j)) = slot else {
+                                        continue;
+                                    };
+                                    let delta0_j = fit_auglag_scalar_offset(
+                                        base_j, self.value, self.censor, inner_fit,
+                                        gbt::AUGLAG_W_EXACT, lambda_cens,
+                                    );
+                                    let base_j_ctr: Vec<f64> = base_j.iter().map(|&v| v + delta0_j).collect();
+                                    for i in inner_val.iter_ones() {
+                                        base_ctr_oof[i] = base_j_ctr[i];
+                                        aug_oof[i] = base_j_ctr[i];
+                                    }
+                                    let k31_cx_j = training_candidates(k31_mat, inner_fit, self.min_support).0;
+                                    if k31_cx_j.rows > 0 {
+                                        let k31_feats_j = screen_k31_cmh_for_mic_residual(
+                                            &k31_cx_j,
+                                            self.y,
+                                            self.value,
+                                            self.censor,
+                                            &base_j_ctr,
+                                            inner_fit,
+                                            lineage_slice,
+                                            self.cfg.screened_features,
+                                        );
+                                        if !k31_feats_j.is_empty() {
+                                            let resid_p = GbtParams {
+                                                seed: p.seed.wrapping_add(900_007).wrapping_add((j as u64 + 1).wrapping_mul(1301)),
+                                                ..*p
+                                            };
+                                            let resid_obj = Objective::AugLagCensored {
+                                                value: self.value,
+                                                censor: self.censor,
+                                                w_exact: gbt::AUGLAG_W_EXACT,
+                                                lambda_cens,
+                                            };
+                                            let m_res = gbt::fit_with_init_margin(
+                                                &k31_cx_j,
+                                                &resid_obj,
+                                                inner_fit,
+                                                inner_es,
+                                                &k31_feats_j,
+                                                &resid_p,
+                                                &base_j_ctr,
+                                            );
+                                            if !m_res.trees.is_empty() {
+                                                let aug_j = m_res.margin_from(&k31_cx_j, &base_j_ctr);
+                                                for i in inner_val.iter_ones() {
+                                                    aug_oof[i] = aug_j[i];
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // Compare aug_oof strictly against BOTH centered base AND uncentered base!
+                                    let lb_ctr = all_row_censored_mae(&base_ctr_oof, self.value, self.censor, inner_val);
+                                    let lb_raw = all_row_censored_mae(&base_oof, self.value, self.censor, inner_val);
+                                    let lb = lb_ctr.min(lb_raw);
+                                    let la = all_row_censored_mae(&aug_oof, self.value, self.censor, inner_val);
+                                    if lb.is_finite() && la.is_finite() {
+                                        fold_diffs.push(lb - la);
+                                    }
+                                }
+
+                                let base_pool_cmae = all_row_censored_mae(&base_oof, self.value, self.censor, train)
+                                    .min(all_row_censored_mae(&base_ctr_oof, self.value, self.censor, train));
+                                let aug_pool_cmae = all_row_censored_mae(&aug_oof, self.value, self.censor, train);
+                                let base_pool_ex = exact_only_mae(&base_oof, self.value, self.censor, train);
+                                let aug_pool_ex = exact_only_mae(&aug_oof, self.value, self.censor, train);
+                                let k_valid = fold_diffs.len();
+                                let (mean_d, se_d, admitted) = if k_valid >= 2 {
+                                    let mean = fold_diffs.iter().sum::<f64>() / k_valid as f64;
+                                    let var = fold_diffs
+                                        .iter()
+                                        .map(|&d| (d - mean) * (d - mean))
+                                        .sum::<f64>()
+                                        / (k_valid - 1) as f64;
+                                    let se = (var / k_valid as f64).sqrt();
+                                    // 1-SE guard + min 0.015 dilution pooled cMAE gain against the better of
+                                    // raw and 0-feature scalar-recentered Stage-1 (eliminates intercept-shift cheats).
+                                    let ok = mean > 1.0 * se + 1e-12
+                                        && (base_pool_cmae - aug_pool_cmae) >= 0.015;
+                                    (mean, Some(se), ok)
+                                } else {
+                                    (0.0, None, false)
+                                };
+
+                                let (final_pred, final_sigma, resid_trees, k31_cands) = if admitted {
+                                    let delta0_o = fit_auglag_scalar_offset(
+                                        &ens_b01.pred, self.value, self.censor, &fit_m,
+                                        gbt::AUGLAG_W_EXACT, lambda_cens,
+                                    );
+                                    let outer_base_ctr: Vec<f64> = ens_b01.pred.iter().map(|&v| v + delta0_o).collect();
+                                    let k31_cx_o = training_candidates(k31_mat, &fit_m, self.min_support).0;
+                                    let k31_cands_o = k31_cx_o.rows;
+                                    if k31_cands_o > 0 {
+                                        let k31_feats_o = screen_k31_cmh_for_mic_residual(
+                                            &k31_cx_o,
+                                            self.y,
+                                            self.value,
+                                            self.censor,
+                                            &outer_base_ctr,
+                                            &fit_m,
+                                            lineage_slice,
+                                            self.cfg.screened_features,
+                                        );
+                                        if !k31_feats_o.is_empty() {
+                                            let resid_p = GbtParams {
+                                                seed: p.seed.wrapping_add(1_100_003),
+                                                ..*p
+                                            };
+                                            let resid_obj = Objective::AugLagCensored {
+                                                value: self.value,
+                                                censor: self.censor,
+                                                w_exact: gbt::AUGLAG_W_EXACT,
+                                                lambda_cens,
+                                            };
+                                            let m_res = gbt::fit_with_init_margin(
+                                                &k31_cx_o,
+                                                &resid_obj,
+                                                &fit_m,
+                                                &val,
+                                                &k31_feats_o,
+                                                &resid_p,
+                                                &outer_base_ctr,
+                                            );
+                                            if !m_res.trees.is_empty() {
+                                                let pred_o = m_res.margin_from(&k31_cx_o, &outer_base_ctr);
+                                                let (sig_o, _, _) = calibrate_all_row_oof_sigma(
+                                                    &aug_oof, self.value, self.censor, train,
+                                                );
+                                                (pred_o, sig_o, m_res.trees.len(), k31_cands_o)
+                                            } else {
+                                                (ens_b01.pred.clone(), b01_sigma, 0, k31_cands_o)
+                                            }
+                                        } else {
+                                            (ens_b01.pred.clone(), b01_sigma, 0, k31_cands_o)
+                                        }
+                                    } else {
+                                        (ens_b01.pred.clone(), b01_sigma, 0, 0)
+                                    }
+                                } else {
+                                    (ens_b01.pred.clone(), b01_sigma, 0, 0)
+                                };
+
+                                let test_nll_latent = mean_interval_nll(
+                                    &final_pred, self.value, self.censor, test, final_sigma,
+                                );
+                                let test_nll_exact_latent = mean_exact_interval_nll(
+                                    &final_pred, self.value, self.censor, test, final_sigma,
+                                );
+                                let mut disagreements = 0usize;
+                                for i in test.iter_ones() {
+                                    let dh = bounds.dual_head_predict(final_pred[i], final_sigma);
+                                    if let Some(bp) = fold.breakpoint
+                                        && dh.clinical_resistant(bp.r_above)
+                                            != dh.clamped_clinical_resistant(bp.r_above)
+                                    {
+                                        disagreements += 1;
+                                    }
+                                }
+                                let info = OofAugLagEnsB01K31Fold {
+                                    k31_admitted: admitted,
+                                    k31_shuffled: is_shuffled,
+                                    k31_residual_trees: resid_trees,
+                                    k31_candidates: k31_cands,
+                                    guard_valid_folds: k_valid,
+                                    guard_mean_delta_cmae: mean_d,
+                                    guard_se_delta_cmae: se_d,
+                                    guard_base_oof_cmae: base_pool_cmae,
+                                    guard_aug_oof_cmae: aug_pool_cmae,
+                                    guard_base_oof_exact_mae: base_pool_ex,
+                                    guard_aug_oof_exact_mae: aug_pool_ex,
+                                    base_head_trees: ens_b01.head_trees,
+                                    base_head_weights: ens_b01.head_weights,
+                                    lambda_cens,
+                                    oof_sigma: final_sigma,
+                                    l_plate: bounds.l_plate,
+                                    u_plate: bounds.u_plate,
+                                    test_nll_latent,
+                                    test_nll_exact_latent,
+                                    clinical_disagreements_vs_latent: disagreements,
+                                };
+                                (final_pred, final_sigma, info)
+                            };
+
+                            if want.oof_auglag_ens_b01_k31_guarded {
+                                let (pred_g, sig_g, info_g) = run_k31_guarded(self.x, false);
+                                for i in test.iter_ones() {
+                                    let dh = bounds.dual_head_predict(pred_g[i], sig_g);
+                                    out.oof_auglag_ens_b01_k31_guarded_latent[i] =
+                                        Some(dh.mu_latent);
+                                    out.oof_auglag_ens_b01_k31_guarded[i] =
+                                        Some(dh.mu_point_clamped);
+                                }
+                                fold.oof_auglag_ens_b01_k31_guarded = Some(info_g);
+                            }
+
+                            if want.oof_auglag_ens_b01_k31_shuffled {
+                                let shuf_seed = self.cfg.seed
+                                    ^ 0x51A7_F1ED_u64
+                                    ^ (f as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                                let perm_x = permute_bitmatrix_columns_within_split(
+                                    self.x, train, test, shuf_seed,
+                                );
+                                let (pred_s, sig_s, info_s) = run_k31_guarded(&perm_x, true);
+                                for i in test.iter_ones() {
+                                    let dh = bounds.dual_head_predict(pred_s[i], sig_s);
+                                    out.oof_auglag_ens_b01_k31_shuffled_latent[i] =
+                                        Some(dh.mu_latent);
+                                    out.oof_auglag_ens_b01_k31_shuffled[i] =
+                                        Some(dh.mu_point_clamped);
+                                }
+                                fold.oof_auglag_ens_b01_k31_shuffled = Some(info_s);
+                            }
+                        }
+                        Err(why) => {
+                            if want.oof_auglag_ens_b01 {
+                                out.oof_auglag_ens_b01_unavailable = Some(why.clone());
+                            }
+                            if want.oof_auglag_ens_b01_k31_guarded {
+                                out.oof_auglag_ens_b01_k31_guarded_unavailable = Some(why.clone());
+                            }
+                            if want.oof_auglag_ens_b01_k31_shuffled {
+                                out.oof_auglag_ens_b01_k31_shuffled_unavailable = Some(why);
+                            }
+                        }
+                    }
+                } else {
+                    let msg = format!(
+                        "fold {f}'s oof-auglag-ens-b01 fits produced no finite validation error"
+                    );
+                    if want.oof_auglag_ens_b01 {
+                        out.oof_auglag_ens_b01_unavailable = Some(msg.clone());
+                    }
+                    if want.oof_auglag_ens_b01_k31_guarded {
+                        out.oof_auglag_ens_b01_k31_guarded_unavailable = Some(msg.clone());
+                    }
+                    if want.oof_auglag_ens_b01_k31_shuffled {
+                        out.oof_auglag_ens_b01_k31_shuffled_unavailable = Some(msg);
                     }
                 }
             }
@@ -2842,6 +3947,38 @@ pub fn fit_plan_with_options(
     program_x: Option<&BitMatrix>,
     tobit_re: Option<&TobitReInputs<'_>>,
 ) -> PlanFit {
+    fit_plan_with_b01_options(
+        x,
+        y,
+        mic,
+        roles,
+        folds,
+        min_support,
+        cfg,
+        arms,
+        grouping,
+        program_x,
+        None,
+        tobit_re,
+    )
+}
+
+/// Full entry point adding optional Block-0 + Block-1 (`program_b01_x`) matrix.
+#[allow(clippy::too_many_arguments)]
+pub fn fit_plan_with_b01_options(
+    x: &BitMatrix,
+    y: &Bits,
+    mic: &[Option<Mic>],
+    roles: &[Role],
+    folds: usize,
+    min_support: u32,
+    cfg: &EvalConfig,
+    arms: &[Arm],
+    grouping: Option<&HoldoutGrouping<'_>>,
+    program_x: Option<&BitMatrix>,
+    program_b01_x: Option<&BitMatrix>,
+    tobit_re: Option<&TobitReInputs<'_>>,
+) -> PlanFit {
     let n = x.cols;
     assert_eq!(y.len(), n);
     assert_eq!(mic.len(), n);
@@ -2893,6 +4030,10 @@ pub fn fit_plan_with_options(
         censoradmet_auglag_unavailable: None,
         oof_auglag_b1_unavailable: None,
         oof_auglag_ens_b1_unavailable: None,
+        oof_auglag_ens_b01_origval_unavailable: None,
+        oof_auglag_ens_b01_unavailable: None,
+        oof_auglag_ens_b01_k31_guarded_unavailable: None,
+        oof_auglag_ens_b01_k31_shuffled_unavailable: None,
         n_mic,
         n_exact,
         folds: Vec::new(),
@@ -2916,6 +4057,14 @@ pub fn fit_plan_with_options(
         oof_auglag_b1_latent: vec![None; n],
         oof_auglag_ens_b1: vec![None; n],
         oof_auglag_ens_b1_latent: vec![None; n],
+        oof_auglag_ens_b01_origval: vec![None; n],
+        oof_auglag_ens_b01_origval_latent: vec![None; n],
+        oof_auglag_ens_b01: vec![None; n],
+        oof_auglag_ens_b01_latent: vec![None; n],
+        oof_auglag_ens_b01_k31_guarded: vec![None; n],
+        oof_auglag_ens_b01_k31_guarded_latent: vec![None; n],
+        oof_auglag_ens_b01_k31_shuffled: vec![None; n],
+        oof_auglag_ens_b01_k31_shuffled_latent: vec![None; n],
     };
     if n_mic < MIN_MIC || n_exact < MIN_EXACT {
         out.unavailable = Some(format!(
@@ -2956,6 +4105,7 @@ pub fn fit_plan_with_options(
     let ctx = FoldCtx {
         x,
         program_x,
+        program_b01_x,
         y,
         value: &value,
         censor: &censor,
@@ -3052,6 +4202,22 @@ pub fn fit_plan_with_options(
                 ),
                 (Arm::OofAugLagB1, &mut out.oof_auglag_b1_unavailable),
                 (Arm::OofAugLagEnsB1, &mut out.oof_auglag_ens_b1_unavailable),
+                (
+                    Arm::OofAugLagEnsB01OrigVal,
+                    &mut out.oof_auglag_ens_b01_origval_unavailable,
+                ),
+                (
+                    Arm::OofAugLagEnsB01,
+                    &mut out.oof_auglag_ens_b01_unavailable,
+                ),
+                (
+                    Arm::OofAugLagEnsB01K31Guarded,
+                    &mut out.oof_auglag_ens_b01_k31_guarded_unavailable,
+                ),
+                (
+                    Arm::OofAugLagEnsB01K31Shuffled,
+                    &mut out.oof_auglag_ens_b01_k31_shuffled_unavailable,
+                ),
             ] {
                 if arms.contains(&arm) {
                     slot.get_or_insert_with(|| why.clone());
@@ -3115,6 +4281,14 @@ pub fn fit_plan_with_options(
                 && out.oof_auglag_b1_unavailable.is_none(),
             oof_auglag_ens_b1: arms.contains(&Arm::OofAugLagEnsB1)
                 && out.oof_auglag_ens_b1_unavailable.is_none(),
+            oof_auglag_ens_b01_origval: arms.contains(&Arm::OofAugLagEnsB01OrigVal)
+                && out.oof_auglag_ens_b01_origval_unavailable.is_none(),
+            oof_auglag_ens_b01: arms.contains(&Arm::OofAugLagEnsB01)
+                && out.oof_auglag_ens_b01_unavailable.is_none(),
+            oof_auglag_ens_b01_k31_guarded: arms.contains(&Arm::OofAugLagEnsB01K31Guarded)
+                && out.oof_auglag_ens_b01_k31_guarded_unavailable.is_none(),
+            oof_auglag_ens_b01_k31_shuffled: arms.contains(&Arm::OofAugLagEnsB01K31Shuffled)
+                && out.oof_auglag_ens_b01_k31_shuffled_unavailable.is_none(),
         };
         if want.any() {
             ctx.fit_grouped_arms(&train, &test, f, &gbt_params, want, &mut fold, &mut out);
@@ -3181,6 +4355,26 @@ pub fn fit_plan_with_options(
             &mut out.oof_auglag_ens_b1_unavailable,
             &mut out.oof_auglag_ens_b1,
         ),
+        (
+            Arm::OofAugLagEnsB01OrigVal,
+            &mut out.oof_auglag_ens_b01_origval_unavailable,
+            &mut out.oof_auglag_ens_b01_origval,
+        ),
+        (
+            Arm::OofAugLagEnsB01,
+            &mut out.oof_auglag_ens_b01_unavailable,
+            &mut out.oof_auglag_ens_b01,
+        ),
+        (
+            Arm::OofAugLagEnsB01K31Guarded,
+            &mut out.oof_auglag_ens_b01_k31_guarded_unavailable,
+            &mut out.oof_auglag_ens_b01_k31_guarded,
+        ),
+        (
+            Arm::OofAugLagEnsB01K31Shuffled,
+            &mut out.oof_auglag_ens_b01_k31_shuffled_unavailable,
+            &mut out.oof_auglag_ens_b01_k31_shuffled,
+        ),
     ] {
         if arms.contains(&arm)
             && slot.is_none()
@@ -3237,6 +4431,45 @@ pub fn fit_plan_with_options(
         out.oof_auglag_ens_b1_latent
             .iter_mut()
             .for_each(|p| *p = None);
+    }
+    for (arm, slot, preds, latent) in [
+        (
+            Arm::OofAugLagEnsB01OrigVal,
+            &mut out.oof_auglag_ens_b01_origval_unavailable,
+            &mut out.oof_auglag_ens_b01_origval,
+            &mut out.oof_auglag_ens_b01_origval_latent,
+        ),
+        (
+            Arm::OofAugLagEnsB01,
+            &mut out.oof_auglag_ens_b01_unavailable,
+            &mut out.oof_auglag_ens_b01,
+            &mut out.oof_auglag_ens_b01_latent,
+        ),
+        (
+            Arm::OofAugLagEnsB01K31Guarded,
+            &mut out.oof_auglag_ens_b01_k31_guarded_unavailable,
+            &mut out.oof_auglag_ens_b01_k31_guarded,
+            &mut out.oof_auglag_ens_b01_k31_guarded_latent,
+        ),
+        (
+            Arm::OofAugLagEnsB01K31Shuffled,
+            &mut out.oof_auglag_ens_b01_k31_shuffled_unavailable,
+            &mut out.oof_auglag_ens_b01_k31_shuffled,
+            &mut out.oof_auglag_ens_b01_k31_shuffled_latent,
+        ),
+    ] {
+        if arms.contains(&arm)
+            && slot.is_none()
+            && tested
+                .iter()
+                .any(|&i| !latent[i].is_some_and(f64::is_finite))
+        {
+            *slot = Some("a latent prediction is not a finite number".into());
+            preds.iter_mut().for_each(|p| *p = None);
+        }
+        if slot.is_some() {
+            latent.iter_mut().for_each(|p| *p = None);
+        }
     }
     if tested.is_empty() {
         out.unavailable = Some("the plan tests no genome with an MIC".into());
